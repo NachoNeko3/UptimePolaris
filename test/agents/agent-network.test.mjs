@@ -8,18 +8,18 @@ const bundle = await build({
   entryPoints: ['backends/worker/src/lib/agent/http-push.ts'], bundle: true, write: false, format: 'esm', platform: 'node',
   plugins: [{ name: 'fixture-db', setup(builder) {
     builder.onResolve({ filter: /\/db\/factory$/ }, () => ({ path: 'factory', namespace: 'fixture' }));
-    builder.onResolve({ filter: /\/db\/sql\/agent$/ }, () => ({ path: 'agent', namespace: 'fixture' }));
-    builder.onResolve({ filter: /\/db\/sql\/monitors$/ }, () => ({ path: 'monitors', namespace: 'fixture' }));
-    builder.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path }) => ({ contents: path === 'factory'
-      ? 'export const getDB = env => env.db; export const withDBScope = (env, fn) => fn(env);'
-      : path === 'agent' ? "export const agentLiveSQL = { fixture: { isActive: 'active', upsertStatic: 'static' } };"
-      : "export const monitorSQL = { fixture: { byAgentToken: 'monitor' } };" }));
+    builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents:
+      'export const getDB = env => env.db; export const withDBScope = (env, fn) => fn(env);' }));
   } }],
 });
 const { handleAgentHttpPush } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
 const writes = [];
 const monitor = { id: 'fixture', type: 'agent', active: 1 };
-const env = { db: { type: 'fixture', queryOne: async sql => sql.includes('FROM agents') ? monitor : { active: 1 },
+const env = { db: { type: 'd1', queryOne: async (sql, params) => {
+  assert.equal(sql, 'SELECT * FROM agents WHERE token=?');
+  assert.deepEqual(params, ['token']);
+  return monitor;
+},
   commit: async statements => { writes.push(...statements); return statements.map(() => 1); } } };
 async function report(network) {
   const raw = new Request('https://fixture/api/public/agent/push/token', { headers: { 'cf-connecting-ip': '203.0.113.1' } });
@@ -29,7 +29,10 @@ async function report(network) {
     json: (value, status = 200) => Response.json(value, { status }) });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).ok, true);
-  return writes.findLast(({ sql }) => sql === 'static').params;
+  const params = writes.findLast(({ sql }) => sql.includes('INSERT INTO machine_live')).params;
+  assert.equal(params.length, 17);
+  assert.equal(params[16], monitor.id);
+  return params;
 }
 const missing = await report({});
 assert.deepEqual(missing.slice(6, 10), [null, null, null, null], 'proxy connection metadata cannot fill missing machine identity');

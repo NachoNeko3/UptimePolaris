@@ -127,10 +127,16 @@ check('a prefix or substring does not satisfy the check', () => {
   循环必须对每个 ID 返回结果，不能在首次拒绝时停止；批次是操作员的选择，
   其中一台失联主机不应掩盖其他结果。
 */
-// Settings live in KV now, so an unreadable settings store is a failing CONFIG namespace.
-// 设置已迁到 KV，因此“设置不可读”是 CONFIG 命名空间读取失败。
-const failingEnv = { CONFIG: { get: async () => { throw new Error('db down'); } } } as unknown as Parameters<typeof enqueueCommands>[0];
-const disabledEnv = { DB: { prepare() { return { bind() { return this; }, all: async () => ({ results: [], meta: {} }) }; } } } as unknown as Parameters<typeof enqueueCommands>[0];
+const failingEnv = { DB: { prepare(sql: string) {
+  assert.equal(sql, "SELECT json,revision FROM runtime_settings WHERE id='main'");
+  return { bind() { return this; }, all: async () => { throw new Error('db down'); } };
+} } } as unknown as Parameters<typeof enqueueCommands>[0];
+const disabledEnv = { DB: { prepare(sql: string) {
+  assert.equal(sql, "SELECT json,revision FROM runtime_settings WHERE id='main'");
+  return { bind() { return this; }, all: async () => ({
+    results: [{ json: JSON.stringify({ 'security.allowAgentCommands': false }), revision: 'fixture' }], meta: {},
+  }) };
+} } } as unknown as Parameters<typeof enqueueCommands>[0];
 
 await checkAsync('a batch reports one verdict per id and does not abort', async () => {
   const results = await enqueueCommands(disabledEnv, ['a', 'b', 'c'], 're_report', null, 0);
@@ -221,7 +227,7 @@ check('both upsertStatic variants supply the same columns', () => {
   assert.equal(blocks.length, 2, 'expected a d1 and a postgres upsertStatic');
 
   const columns = (sql: string): string[] => {
-    const match = /INSERT INTO machine_live\s*\(([\s\S]*?)\)\s*VALUES/.exec(sql);
+    const match = /INSERT INTO machine_live\s*\(([\s\S]*?)\)\s*(?:SELECT|VALUES)/.exec(sql);
     return match ? match[1].split(',').map((c) => c.trim()).filter(Boolean) : [];
   };
 
@@ -230,13 +236,11 @@ check('both upsertStatic variants supply the same columns', () => {
   const pgCols = columns(postgres);
 
   assert.deepEqual(pgCols, d1Cols, 'the two backends insert different columns');
-  // 16 is the number of values `handler.ts` binds; a mismatch is a runtime error
-  // on whichever backend is short.
-  // 16 是 handler.ts 绑定的值数；任一后端占位符不足都会在运行时出错。
   assert.equal(d1Cols.length, 16);
   assert.ok(d1Cols.includes('probe_capabilities'), 'probe_capabilities must be inserted');
 
-  assert.equal((d1.match(/\?/g) ?? []).length, d1Cols.length);
+  assert.match(d1, /WHERE EXISTS \(SELECT 1 FROM agents WHERE id = \? AND active = 1\)/);
+  assert.equal((d1.match(/\?/g) ?? []).length, d1Cols.length + 1);
   const highest = Math.max(0, ...[...postgres.matchAll(/\$(\d+)/g)].map((m) => Number(m[1])));
   assert.equal(highest, pgCols.length);
 });
@@ -245,7 +249,7 @@ check('every ON CONFLICT assignment names a column the INSERT supplies', () => {
   const source = readSource(AGENT_SQL);
   const blocks = [...source.matchAll(/upsertStatic: `([\s\S]*?)`/g)].map((m) => m[1]);
   for (const sql of blocks) {
-    const columnList = /INSERT INTO machine_live\s*\(([\s\S]*?)\)\s*VALUES/.exec(sql);
+    const columnList = /INSERT INTO machine_live\s*\(([\s\S]*?)\)\s*(?:SELECT|VALUES)/.exec(sql);
     const cols = columnList ? columnList[1].split(',').map((c) => c.trim()) : [];
     const setClause = /DO UPDATE SET([\s\S]*)$/.exec(sql);
     const assigned = setClause

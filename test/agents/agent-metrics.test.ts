@@ -18,7 +18,7 @@ assert.deepEqual(parsed.connections, frame.connections);
 assert.equal(parsed.process, null);
 const sent: Parameters<AnalyticsEngineDataset['writeDataPoint']>[0][] = [];
 const env = { UPTIME: { writeDataPoint: (point) => sent.push(point) } } as unknown as Env;
-writeAgentHistory(env, 'metric-fixture', parsed, 180);
+writeAgentHistory(env, 'metric-fixture', parsed, true, []);
 assert.equal(sent[0].doubles![6], -1);
 assert.equal(sent[0].doubles![15], -1);
 assert.equal(sent[0].doubles![16], 0);

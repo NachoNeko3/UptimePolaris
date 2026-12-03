@@ -67,6 +67,8 @@ CREATE TABLE theme_versions (id TEXT,version TEXT,digest TEXT,prefix TEXT,manife
 CREATE TABLE presentation_state (id TEXT PRIMARY KEY,config_json TEXT,revision TEXT,updated_at INTEGER);
 CREATE TABLE theme_operations (id TEXT PRIMARY KEY,token TEXT NOT NULL,expires_at INTEGER NOT NULL);
 CREATE TABLE live_state (id TEXT PRIMARY KEY, json TEXT, updated_at INTEGER);
+CREATE TABLE runtime_settings (id TEXT PRIMARY KEY CHECK (id='main'), json TEXT NOT NULL, revision TEXT NOT NULL);
+INSERT INTO runtime_settings(id,json,revision) VALUES('main','{}','initial');
 `);
 const request = (path, init = {}) => mf.dispatchFetch('http://localhost' + path, init);
 const admin = { authorization: 'Bearer theme-layout-admin', 'content-type': 'application/json' };

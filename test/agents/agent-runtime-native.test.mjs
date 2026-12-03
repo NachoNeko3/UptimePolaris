@@ -38,8 +38,9 @@ async function run(transport, locked = null) {
   try {
     await copyFile(binary,executable);
     const origin=(await mf.ready).origin;
+    // Miniflare resets request sockets; Node's pooled fetch can race Windows socket closure.
     const request=async(path,method='GET',body)=>{
-      const response=await fetch(origin+path,{method,headers:{authorization:'Bearer runtime-native-secret','content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});
+      const response=await mf.dispatchFetch(origin+path,{method,headers:{authorization:'Bearer runtime-native-secret','content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});
       assert.equal(response.status>=200&&response.status<300,true,await response.clone().text());
       return response.json();
     };
