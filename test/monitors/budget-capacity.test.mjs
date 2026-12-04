@@ -11,6 +11,7 @@ const adminToken = 'isolated-budget-test';
 const source = `
 import { api } from './backends/worker/src/api';
 import { runTick } from './backends/worker/src/lib/jobs/tick.ts';
+import { flushTickUsage } from './backends/worker/src/lib/settings/usage.ts';
 import { budgetedFetch, ExternalRequestBudget } from './backends/worker/src/lib/http/request-budget.ts';
 import { scheduleAgentProbeJobs, pollAgentProbeJobs, pruneAgentProbeJobs } from './backends/worker/src/lib/agent/probes.ts';
 import { loadHeartbeats, prepareAvailabilityDayWrites, upsertDay } from './backends/worker/src/lib/monitor/store.ts';
@@ -25,6 +26,10 @@ const log = console.log.bind(console);
 console.log = (line) => { try { const value = JSON.parse(line); if (value.event === 'tick_db_usage') tickUsage = value; } catch {} };
 export default { async fetch(request, env, ctx) {
   const url = new URL(request.url);
+  if (url.pathname === '/__flush-usage') {
+    await flushTickUsage(env);
+    return Response.json({ ok: true });
+  }
   if (url.pathname === '/__tick') {
     clock = Number(url.searchParams.get('now')) * 1000;
     const result = await runTick(env, Math.floor(clock / 1000));
@@ -185,22 +190,13 @@ try {
   assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM heartbeat_ring').first()).n, 50);
   console.log('D1 tick usage:', tick.body.usage.binding_requests, 'binding calls,', tick.body.usage.statements, 'statements,', tick.body.usage.rows_read, 'rows read,', tick.body.usage.rows_written, 'rows written');
 
-  /**
-   * The same figures are persisted for the console's usage panel.
-   *
-   * `recordTickUsage` is fire-and-forget inside `runTick`'s `finally`, so the
-   * row is written shortly after the tick returns. The wait is bounded and
-   * short: if the row does not appear within it, the accumulation is broken
-   * rather than merely slow.
-   *
-   * 同一组数据为控制台用量面板持久化。recordTickUsage 在 runTick 的 finally 中异步执行，
-   * 因此行会在 tick 返回后稍晚写入；等待时间短且有上限，超时说明累积逻辑损坏而非只是慢。
-   */
-  let usageRow = null;
-  for (let i = 0; i < 40 && !usageRow; i++) {
-    usageRow = await db.prepare('SELECT * FROM usage_daily').first();
-    if (!usageRow) await new Promise((r) => setTimeout(r, 25));
-  }
+  assert.equal(await db.prepare('SELECT * FROM usage_daily').first(), null, 'one tick stays in memory');
+  const pendingUsage = await request('/api/admin/usage', { headers });
+  assert.equal(pendingUsage.body.observed, true);
+  assert.equal(pendingUsage.body.ticks, 1);
+  assert.equal(pendingUsage.body.d1RowsRead, tick.body.usage.rows_read);
+  await request('/__flush-usage');
+  const usageRow = await db.prepare('SELECT * FROM usage_daily').first();
   assert(usageRow !== null, 'usage_daily row was not written');
   assert.equal(usageRow.ticks, 1);
   assert(usageRow.rows_read > 0, 'rows read were not accumulated');
@@ -217,6 +213,7 @@ try {
   assert.equal(usage.body.plan, 'free');
   assert(usage.body.d1RowsRead > 0 && usage.body.d1RowsWritten > 50);
   assert.equal(usage.body.ticks, 1);
+  assert.deepEqual(usage.body, pendingUsage.body, 'flush preserves the real-time report');
   assert.equal(usage.body.limits.d1RowsRead, 5_000_000);
   assert.equal(usage.body.limits.subrequests, 50);
 

@@ -10,6 +10,7 @@ import { pruneAgentProbeJobs } from '../agent/probes';
 import { analyticsReadable, queryDaily } from '../analytics-engine';
 import { D1Adapter } from '../db/d1';
 import { getDB, withDBScope } from '../db/factory';
+import { databaseIdentity } from '../db/setup-control';
 import { agentLiveSQL } from '../db/sql/agent';
 import { eventsSQL } from '../db/sql/events';
 import { liveStateSQL } from '../db/sql/live-state';
@@ -134,12 +135,12 @@ async function runSyncScoped(env: Env): Promise<SyncResult> {
     /*
       Housekeeping, with the windows read once.
 
-      `readAll` is a single query and is cached for 15s, so reading the three
+      `readAll` is a single query and is cached for 60s, so reading the three
       retention values here costs one statement on a cold isolate and nothing on
       a warm one - and it keeps the defaults in one place (`settings.ts`) rather
       than having each prune function reach for a different constant.
 
-      清理时只读取一次保留窗口。`readAll` 只执行一次查询并缓存 15 秒，
+      清理时只读取一次保留窗口。`readAll` 只执行一次查询并缓存 60 秒，
       因此在冷 isolate 中读取三个保留值只需一条语句，热 isolate 无需额外语句；
       默认值集中在 `settings.ts`，避免各清理函数分别引用不同常量。
     */
@@ -247,6 +248,24 @@ async function writeSyncCursor(env: Env, cursor: string): Promise<void> {
 /** Daily sync becomes eligible at 00:10 UTC; the minute tick runs it once per day. / 每日同步在 UTC 00:10 后由分钟 tick 触发，每天一次。 */
 const SYNC_START_MINUTE = 10;
 const SYNC_RETRY_SECONDS = 600;
+let lastSyncedD1UtcDay = new WeakMap<D1Database, string>();
+const lastSyncedPostgresUtcDay = new Map<string, string>();
+
+export function resetDailySyncCache(env?: Env): void {
+  if (!env) {
+    lastSyncedD1UtcDay = new WeakMap<D1Database, string>();
+    lastSyncedPostgresUtcDay.clear();
+    return;
+  }
+  const target = databaseIdentity(env);
+  if (typeof target === 'string') lastSyncedPostgresUtcDay.delete(target);
+  else lastSyncedD1UtcDay.delete(target);
+}
+
+function rememberSyncedDay(target: string | D1Database, day: string): void {
+  if (typeof target === 'string') lastSyncedPostgresUtcDay.set(target, day);
+  else lastSyncedD1UtcDay.set(target, day);
+}
 
 interface SyncMarker {
   /** UTC day whose sync completed. / 已完成同步的 UTC 日期。 */
@@ -302,14 +321,21 @@ export async function maybeRunDailySync(env: Env, now: number): Promise<SyncResu
   const at = new Date(now * 1000);
   if (at.getUTCHours() * 60 + at.getUTCMinutes() < SYNC_START_MINUTE) return null;
   const today = at.toISOString().slice(0, 10);
+  const target = databaseIdentity(env);
+  const lastSyncedUtcDay = typeof target === 'string' ? lastSyncedPostgresUtcDay.get(target) : lastSyncedD1UtcDay.get(target);
+  if (lastSyncedUtcDay === today) return null;
   // 先读一次只是快速跳过，真正的互斥由 claimDailySync 的条件写入保证。
   // The read only skips the common case; claimDailySync's conditional write is the real exclusion.
   const marker = await readSyncMarker(env);
-  if (marker.day === today) return null;
+  if (marker.day === today) {
+    rememberSyncedDay(target, today);
+    return null;
+  }
   if (marker.retryAt && marker.retryAt > now) return null;
   if (!await claimDailySync(env, today, now)) return null;
   const result = await runSync(env);
   await writeSyncMarker(env, { day: today });
+  rememberSyncedDay(target, today);
   return result;
 }
 

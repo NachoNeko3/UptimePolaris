@@ -7,7 +7,7 @@ import { loadPresentation,savePresentation } from '../../backends/worker/src/lib
 import { AiStore } from '../../backends/worker/src/lib/ai/store';
 import { consumeCheckQueue } from '../../backends/worker/src/lib/queue/consumer';
 import { enqueueDueChecks } from '../../backends/worker/src/lib/queue/producer';
-import { loadQueue, INITIAL_QUEUE_JSON, queueSql } from '../../backends/worker/src/lib/queue/control';
+import { invalidateQueueCache, loadQueue, INITIAL_QUEUE_JSON, queueSql } from '../../backends/worker/src/lib/queue/control';
 import { AnalyticsWriter, beginAnalyticsBatch } from '../../backends/worker/src/lib/analytics-engine';
 import { writeSettings } from '../../backends/worker/src/lib/settings/store';
 import { checkDomain } from '../../backends/worker/src/lib/check/domain';
@@ -46,7 +46,7 @@ export async function queueScenario(env: Env, db: DBAdapter) {
     assert.doesNotMatch(text, /fixture-queue-key|fixture private|ciphertext/);
     return { status: response.status, body: JSON.parse(text) };
   };
-  const control = async (change: any) => { const q = await loadQueue(env); Object.assign(q.state, change); await db.execute(sql('UPDATE check_queue_control SET json=?,revision=? WHERE id=1'), [JSON.stringify(q.state), crypto.randomUUID()]); };
+  const control = async (change: any) => { const q = await loadQueue(env); Object.assign(q.state, change); await db.execute(sql('UPDATE check_queue_control SET json=?,revision=? WHERE id=1'), [JSON.stringify(q.state), crypto.randomUUID()]); invalidateQueueCache(env); };
   const reset = async () => {
     for (const table of ['monitors', 'ai_models', 'ai_channels', 'pending_notifications', 'events', 'heartbeat_ring'])
       await db.execute(`DELETE FROM ${table}`);
@@ -54,6 +54,7 @@ export async function queueScenario(env: Env, db: DBAdapter) {
     await db.execute('DELETE FROM cron_tick_lease');
     await db.execute(sql('UPDATE ai_runtime SET json=?,revision=? WHERE id=1'), ['{"models":{},"channels":{}}', crypto.randomUUID()]);
     await db.execute(sql('UPDATE check_queue_control SET json=?,revision=? WHERE id=1'), [INITIAL_QUEUE_JSON, crypto.randomUUID()]);
+    invalidateQueueCache(env);
     sent.length = 0;
     ae.length = 0;
     calls = 0;
@@ -252,12 +253,15 @@ export async function queueScenario(env: Env, db: DBAdapter) {
     await db.execute('DELETE FROM cron_tick_lease');
     assert.equal((await withWriterLease(env, async () => true, true)).acquired, false);
     await db.execute('DROP TABLE check_queue_control');
+    invalidateQueueCache(env);
     await native('no-queue-schema');
     assert.equal((await request('GET')).body.schema, 'missing');
     await runTick(env, clock);
     assert.equal(calls, 1);
     await db.execute("CREATE TABLE check_queue_control(id INTEGER PRIMARY KEY,json TEXT NOT NULL,revision TEXT NOT NULL)");
+    invalidateQueueCache(env);
     await db.execute(sql('INSERT INTO check_queue_control VALUES(1,?,?)'), ['{broken', 'broken']);
+    invalidateQueueCache(env);
     assert.equal((await request('GET')).body.schema, 'unavailable');
     clock += 60;
     await runTick(env, clock);
@@ -281,6 +285,7 @@ export async function queueEdgeScenario(env: Env, db: DBAdapter) {
       await db.execute(`DELETE FROM ${table}`);
     await db.execute(sql('UPDATE ai_runtime SET json=?,revision=? WHERE id=1'), ['{"models":{},"channels":{}}', crypto.randomUUID()]);
     await db.execute(sql('UPDATE check_queue_control SET json=?,revision=? WHERE id=1'), [JSON.stringify({ ...JSON.parse(INITIAL_QUEUE_JSON), enabled: true }), crypto.randomUUID()]);
+    invalidateQueueCache(env);
     await db.execute(sql('INSERT INTO cron_tick_lease(id,owner,lease_until,completed_minute) VALUES(1,NULL,0,?) ON CONFLICT(id) DO UPDATE SET owner=NULL,lease_until=0,completed_minute=excluded.completed_minute'), [Math.floor(clock / 60) * 60]);
     sent.length = 0;
     calls = 0;
@@ -417,6 +422,7 @@ export async function runQueueD1() {
       await queueScenario(env, db);
     if (!process.env.QUEUE_EDGES_ONLY) {
       await db.execute(sqlForD1ResetQueue());
+      invalidateQueueCache(env);
     }
     await queueEdgeScenario(env, db);
   }

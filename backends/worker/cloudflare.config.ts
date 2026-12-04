@@ -35,6 +35,8 @@ export default defineConfig({
 			}),
 		],
 		exports: {
+			default: workerExports.worker({ cache: { enabled: false } }),
+			PublicApi: workerExports.worker({ cache: { enabled: true } }),
 			// 旧版初始化配置的 Durable Object 已删除；tombstone 用于清理仍存在的命名空间。
 			// The old setup configuration Durable Object is gone; the tombstone removes any existing namespace.
 			SetupConfiguration: workerExports.durableObject({ state: "deleted" }),

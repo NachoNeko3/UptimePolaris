@@ -14,7 +14,7 @@ const worker = await build({
   stdin: {
     contents: `
       import { storeAgentDaily, loadAgentDaily, pruneAgentDaily } from './backends/worker/src/lib/agent/history.ts';
-      import { maybeRunDailySync, runSync } from './backends/worker/src/lib/jobs/daily-sync.ts';
+      import { maybeRunDailySync, resetDailySyncCache, runSync } from './backends/worker/src/lib/jobs/daily-sync.ts';
       import { resetSettingsCache } from './backends/worker/src/lib/settings/store.ts';
       Date.now = () => ${fixtureNow};
       let failed = false;
@@ -36,6 +36,10 @@ const worker = await build({
       } };
       export default { async fetch(request, env) {
         const path = new URL(request.url).pathname;
+        if (path === '/reset-sync-cache') {
+          resetDailySyncCache(env);
+          return new Response(null, { status: 204 });
+        }
         if (path === '/archive') {
           const { id, day, point, retention = 400 } = await request.json();
           await storeAgentDaily(env, day, new Map([[id, point]]), retention);
@@ -179,6 +183,7 @@ try {
   assert.equal(JSON.parse((await db.prepare("SELECT json FROM live_state WHERE id='sync-meta'").first()).json).day, '2026-01-02');
   assert.equal((await syncAt(due + 60)).result, null, 'a second run on the same UTC day is skipped');
   await db.prepare("UPDATE live_state SET json=? WHERE id='sync-meta'").bind(JSON.stringify({ retryAt: due + 600 })).run();
+  await request('/reset-sync-cache');
   assert.equal((await syncAt(due + 300)).result, null, 'a failed run waits for its retry time');
   assert.equal(typeof (await syncAt(due + 600)).result?.status, 'string');
 

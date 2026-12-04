@@ -3,8 +3,8 @@ import { validateBuiltinThemeOptions } from '../../../../../shared/builtin-theme
 import type { Env } from '../../types';
 import { getDB } from '../db/factory';
 import { themeSQL } from '../db/sql/themes';
-import { loadPresentation } from '../presentation/store';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidatePresentationCache, loadPresentation } from '../presentation/store';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { parseManifest, validOption } from './manifest';
 import { validateThemePageLayout } from '../../../../../shared/theme-layout';
 import { acquireThemeLease } from './lease';
@@ -98,6 +98,8 @@ async function removeLeasedTheme(env: Env, short: string, expectedId: string, le
         { sql: `DELETE FROM theme_versions WHERE id=${pg ? '$1' : '?'} AND EXISTS (SELECT 1 FROM presentation_state WHERE id='main' AND revision=${guard}) AND EXISTS (SELECT 1 FROM themes WHERE id=theme_versions.id AND deleting=1)${leaseGuard}`, params: [theme.id,next,theme.id,lease.token,Date.now()] },
         visibilityRevisionWrite(now,pg),
       ]);
+      invalidateVisibilityRevisionCache(env);
+      invalidatePresentationCache(env);
       const offset = pg ? 1 : 0;
       if (changes[offset] === 1 && changes[offset + 1] === 1) { marked = true; break; }
       if (changes[offset] === 1 && changes[offset + 1] === 0) {

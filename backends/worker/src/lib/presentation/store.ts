@@ -10,18 +10,42 @@ import {
 import { resolveBuiltinPageView } from '../../../../../shared/builtin-theme';
 import type { Env } from '../../types';
 import { getDB } from '../db/factory';
-import { visibilityRevisionWrite } from '../public/cache';
+import { databaseIdentity } from '../db/setup-control';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { publicPathKind } from '../../../../../shared/public-page-paths';
 
+const CACHE_TTL_MS = 30_000;
+interface PresentationCacheEntry { at: number; state: PresentationState }
+let d1Cache = new WeakMap<D1Database, PresentationCacheEntry>();
+const postgresCache = new Map<string, PresentationCacheEntry>();
+
+export function invalidatePresentationCache(env?: Env): void {
+  if (!env) {
+    d1Cache = new WeakMap<D1Database, PresentationCacheEntry>();
+    postgresCache.clear();
+    return;
+  }
+  const target = databaseIdentity(env);
+  if (typeof target === 'string') postgresCache.delete(target);
+  else d1Cache.delete(target);
+}
+
 export async function loadPresentation(env: Env): Promise<PresentationState> {
+  const target = databaseIdentity(env), now = Date.now();
+  const cached = typeof target === 'string' ? postgresCache.get(target) : d1Cache.get(target);
+  if (cached && now - cached.at < CACHE_TTL_MS) return structuredClone(cached.state);
   const row = await getDB(env).queryOne<{
     config_json: string;
     revision: string;
   }>("SELECT config_json,revision FROM presentation_state WHERE id='main'");
-  if (!row) return { config: defaultPresentation(), revision: 'initial' };
-  const config = parsePresentation(JSON.parse(row.config_json));
-  if (!config || typeof row.revision !== 'string' || !row.revision) throw new Error('invalid_presentation');
-  return { config, revision: row.revision };
+  const config = row ? parsePresentation(JSON.parse(row.config_json)) : defaultPresentation();
+  const revision = row ? row.revision : 'initial';
+  if (!config || typeof revision !== 'string' || !revision) throw new Error('invalid_presentation');
+  const state = { config, revision };
+  const entry = { at: now, state };
+  if (typeof target === 'string') postgresCache.set(target, entry);
+  else d1Cache.set(target, entry);
+  return structuredClone(state);
 }
 export async function savePresentation(
   env: Env,
@@ -55,6 +79,8 @@ export async function savePresentation(
       params: [],
     });
   const changes = await db.commit(writes);
+  invalidateVisibilityRevisionCache(env);
+  invalidatePresentationCache(env);
   return changes[db.type === 'postgres' ? 1 : 0] === 1;
 }
 export async function agentPresentationEnabled(env: Env): Promise<boolean> {

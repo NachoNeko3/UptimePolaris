@@ -30,7 +30,7 @@ import { iconEtag, readSiteIcon } from '../settings/site-icon';
 import type { MaintenanceWindow } from '../settings/store';
 import { readAll, readSiteMetadata } from '../settings/store';
 import { pageTheme } from '../theme/registry';
-import { pageMonitors, requestPage } from '../presentation/context';
+import { pageMonitorById, pageMonitorByNumId, pageMonitors, requestPage } from '../presentation/context';
 import { publicServers } from '../presentation/servers';
 import { buildMaintenanceNotices, maintenanceState, publicMaintenance } from './maintenance';
 import { buildPublicConfig, buildPublicMonitorPayload, publicGroupName } from './payload';
@@ -38,6 +38,7 @@ import { getProbeSourceState, staleProbeReading } from './probe-source';
 import { publicAgentLive, publicMessage, publicTarget } from './redaction';
 import { pushRoutes } from './push';
 import { monitorProbeDetail, multiProbeOptions } from '../monitor/consensus';
+import { PUBLIC_CACHE_CONTROL } from './cache';
 
 publicRoutes.get('/api/public/status', async (c) => {
   const monitors = await pageMonitors(c.env, c.req.raw);
@@ -102,7 +103,7 @@ publicRoutes.get('/api/public/status', async (c) => {
 publicRoutes.get('/api/public/status/detail', async (c) => {
   const id = c.req.query('id');
   if (!id) return c.json({ error: 'id required' }, 400);
-  const visible = (await pageMonitors(c.env, c.req.raw)).find(monitor => monitor.id === id);
+  const visible = await pageMonitorById(c.env, c.req.raw, id);
   if (!visible) return c.json({ error: 'not_found' }, 404);
   const history = await loadUptime(c.env, [id]);
   return c.json({ id, days: history.get(id) ?? [], ...await monitorProbeDetail(c.env, visible, Math.floor(Date.now()/1000), true) });
@@ -184,7 +185,7 @@ publicRoutes.get('/api/public/agent/detail/:numId', async (c) => {
 });
 
 /** Public UI payloads follow the shapes defined in lib/ui-api.ts; cache policy is applied by middleware. / 公共界面数据遵循 lib/ui-api.ts 定义的结构；缓存策略由中间件应用。 */
-const UI_CACHE = 'public, max-age=0, s-maxage=15';
+const UI_CACHE = PUBLIC_CACHE_CONTROL;
 
 publicRoutes.get('/api/public/maintenance', async (c) => c.json(
   await publicMaintenance(c.env), 200, { 'cache-control': 'no-store' },
@@ -282,7 +283,7 @@ publicRoutes.get('/api/public/icon', async (c) => {
 /** Proxy monitor favicons only when site.syncMonitorIcons is enabled. / 仅在启用 site.syncMonitorIcons 时代理监控网站图标。 */
 publicRoutes.get('/api/public/monitor-icon', async (c) => {
   const id = c.req.query('id');
-  const monitor = (await pageMonitors(c.env, c.req.raw)).find(m => m.type === 'http' && m.num_id === Number(id));
+  const monitor = await pageMonitorByNumId(c.env, c.req.raw, Number(id), { type: 'http' });
   if (!monitor) return c.json({ error: 'not_found' }, 404);
   return monitorIconResponse(c.env, monitor.target);
 });
@@ -294,7 +295,7 @@ publicRoutes.get('/api/public/monitors/:numId', async (c) => {
   const numId = Number.parseInt(c.req.param('numId'), 10);
   if (!Number.isFinite(numId)) return c.json({ error: 'not found' }, 404);
 
-  const row = (await pageMonitors(c.env, c.req.raw)).find(monitor => monitor.num_id === numId);
+  const row = await pageMonitorByNumId(c.env, c.req.raw, numId);
   if (!row) return c.json({ error: 'not found' }, 404);
 
   const live = await loadLive(c.env);

@@ -6,13 +6,14 @@ import { monitorQueueVersion } from '../monitor/writes';
 import { loadLiveFresh } from '../monitor/store';
 import { loadPresentation } from '../presentation/store';
 import { AiStore, aiStorageError } from '../ai/store';
-import { SubscriptionStore } from '../subscriptions/store';
+import { SubscriptionStore, hasEnabledSubscriptions } from '../subscriptions/store';
+import { cleanupDueSubscriptionDocuments } from '../subscriptions/runtime';
 import { ExternalRequestBudget } from '../http/request-budget';
 import { commitTickWrites } from '../jobs/tick-commit';
-import { loadQueue, queueWrite, taskKey } from './control';
+import { invalidateQueueCache, loadQueue, queueWrite, taskKey } from './control';
 export const queueEligible = (monitor: Monitor) => Boolean(monitor.active && (monitor.type === 'http' || monitor.type === 'http_chain' || monitor.type === 'tcp') && monitorProbeSource(monitor).type === 'worker');
 export async function enqueueDueChecks(env: Env, now: number, owner: string, ensure: () => Promise<void>, budget: ExternalRequestBudget): Promise<void> {
-  let snapshot = await loadQueue(env);
+  let snapshot = await loadQueue(env, { fresh: true });
   if (!snapshot.state.enabled)
     return;
   const previous = JSON.stringify(snapshot.state);
@@ -32,8 +33,9 @@ export async function enqueueDueChecks(env: Env, now: number, owner: string, ens
   for (const model of models)
     versions.set(`ai:${model.id}`, `${model.live.revision}:${model.live.channelRevision}`);
   const aiEnabled = (await loadPresentation(env)).config.aiEnabled;
-  await new SubscriptionStore(db).cleanup();
-  const subscriptions = (await new SubscriptionStore(db).list()).filter(item => item.enabled && item.archivedAt === null && (item.category !== 'model' || aiEnabled));
+  await cleanupDueSubscriptionDocuments(env);
+  const subscriptions = await hasEnabledSubscriptions(env)
+    ? (await new SubscriptionStore(db).list()).filter(item => item.enabled && item.archivedAt === null && (item.category !== 'model' || aiEnabled)) : [];
   for (const item of subscriptions) versions.set(`subscription:${item.id}`, item.syncRevision);
   for (const [id, batch] of Object.entries(snapshot.state.pending)) {
     batch.message.tasks = batch.message.tasks.filter(task => task.expiresAt > now && versions.get(taskKey(task)) === (task.kind === 'ai' ? `${task.version}:${task.channelVersion}` : task.version));
@@ -71,11 +73,13 @@ export async function enqueueDueChecks(env: Env, now: number, owner: string, ens
   if (JSON.stringify(snapshot.state) !== previous) {
     await ensure();
     await commitTickWrites(db, owner, Math.floor(Date.now() / 1000), [queueWrite(env, snapshot)]);
-    snapshot = await loadQueue(env);
+    invalidateQueueCache(env);
+    snapshot = await loadQueue(env, { fresh: true });
   }
   if (!env.CHECK_QUEUE) {
     snapshot.state.lastError = { code: 'binding_missing', at: now };
     await commitTickWrites(db, owner, Math.floor(Date.now() / 1000), [queueWrite(env, snapshot)]);
+    invalidateQueueCache(env);
     return;
   }
   const due = Object.values(snapshot.state.pending).filter(batch => batch.sentAt === null || now - batch.sentAt >= 90);
@@ -107,4 +111,5 @@ export async function enqueueDueChecks(env: Env, now: number, owner: string, ens
   }
   await ensure();
   await commitTickWrites(db, owner, Math.floor(Date.now() / 1000), [queueWrite(env, snapshot)]);
+  invalidateQueueCache(env);
 }

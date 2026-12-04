@@ -105,7 +105,7 @@ export type SettingValue<K extends SettingKey> = (typeof SPECS)[K]['default'];
 
 export const SETTING_KEYS = Object.keys(SPECS) as SettingKey[];
 
-const CACHE_TTL_MS = 15_000;
+const CACHE_TTL_MS = 60_000;
 let cache: { at: number; target: string | D1Database; values: Record<SettingKey, unknown>; stored: Set<string>; invalid: SettingsSnapshot['invalid'] } | null = null;
 
 type StoredSettings = Record<string, unknown>;

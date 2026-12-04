@@ -1,12 +1,12 @@
 import { Hono } from 'hono';
 import { parseOptions, type AgentMachineOptions, type Env } from '../../types';
 import { getDB } from '../db/factory';
-import { deleteAgent } from './registry';
+import { deleteAgent, invalidateAgentTokenCache } from './registry';
 import { randomToken } from '../auth/service';
 import { loadFleetWithSummary } from './fleet';
 import { handleGetAgentConfiguration, handleSaveAgentConfiguration } from './runtime-config';
 import { agentPresentationEnabled } from '../presentation/store';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { invalidateConfig } from '../monitor/store';
 import { agentReleaseFailureReason, latestAgentRelease } from './release';
 
@@ -46,6 +46,8 @@ agentRoutes.post('/api/admin/agents/visibility', async c => {
     writes.push({sql:`UPDATE agents SET is_public=${arg(1)},updated_at=${arg(2)} WHERE id IN (${chunk.map((_,i)=>arg(i+3)).join(',')})`,params:[body.is_public?1:0,now,...chunk]});
   }
   const changes=await db.commit([...writes,visibilityRevisionWrite(now,db.type==='postgres')]);
+  for (const id of ids) invalidateAgentTokenCache(c.env, { id });
+  invalidateVisibilityRevisionCache(c.env);
   return c.json({ok:true,updated:changes.slice(0,writes.length).reduce((sum,n)=>sum+n,0),is_public:body.is_public});
 });
 
@@ -67,6 +69,7 @@ agentRoutes.post('/api/admin/agents', async (c) => {
   await db.execute(db.type === 'postgres'
     ? 'INSERT INTO agents (id,name,token,options_json,created_at,updated_at,is_public) VALUES ($1,$2,$3,$4,$5,$6,$7)'
     : 'INSERT INTO agents (id,name,token,options_json,created_at,updated_at,is_public) VALUES (?,?,?,?,?,?,?)', params);
+  invalidateAgentTokenCache(c.env, { token });
   return c.json({ id, token }, 201);
 });
 
@@ -88,6 +91,7 @@ agentRoutes.post('/api/admin/agents/:id/rename', async (c) => {
       : "UPDATE agents SET name = ?, updated_at = ? WHERE id = ?",
     [name, Math.floor(Date.now() / 1000), c.req.param('id')],
   );
+  invalidateAgentTokenCache(c.env, { id: c.req.param('id') });
   if (!result.rowsAffected) return c.json({ error: 'agent_not_found' }, 404);
   return c.json({ ok: true, name });
 });
@@ -113,6 +117,8 @@ agentRoutes.post('/api/admin/agents/:id/active', async (c) => {
     params: [now, id, id],
   });
   const results = await db.commit([...writes, visibilityRevisionWrite(now, pg)]);
+  invalidateAgentTokenCache(c.env, { id });
+  invalidateVisibilityRevisionCache(c.env);
   if (!results[0]) return c.json({ error: 'agent_not_found' }, 404);
   invalidateConfig();
   return c.json({ ok: true, active, paused_monitors: !active && pauseMonitors === true ? results[1] : 0 });
@@ -147,6 +153,7 @@ agentRoutes.post('/api/admin/agents/:id/probe', async (c) => {
       : 'UPDATE agents SET options_json = ?, updated_at = ? WHERE id = ?',
     [JSON.stringify(options), Math.floor(Date.now() / 1000), id],
   );
+  invalidateAgentTokenCache(c.env, { id });
   return c.json({ ok: true, probe_enabled: enabled });
 });
 

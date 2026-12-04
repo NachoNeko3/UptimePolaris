@@ -4,7 +4,7 @@ import { getDB } from '../db/factory';
 import { liveStateSQL } from '../db/sql/live-state';
 import { monitorSQL } from '../db/sql/monitors';
 import { invalidateConfig, invalidateLive } from './store';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { monitorAlertParent } from './alerts';
 import { monitorAlertParentError } from '../../../../../shared/monitor-alerts';
 import { parseLiveState } from './stored-json';
@@ -22,17 +22,11 @@ const INVALID_D1_LIVE_STATE = `EXISTS (SELECT 1 FROM live_state current WHERE cu
 export class MonitorChanged extends Error {}
 export class MonitorAlertParentInvalid extends Error {}
 
-export function liveSnapshotGuard(previous: LiveState, ids: string[], now: number): { sql: string; params: unknown[] } {
-  return {
-    sql: `INSERT INTO live_state(id,json,updated_at)
-      SELECT 'all', CASE WHEN NOT ${INVALID_D1_LIVE_STATE} AND NOT EXISTS (
-        SELECT 1 FROM json_each(?) snapshot
-        WHERE json_extract(COALESCE((SELECT json FROM live_state WHERE id='all'),'{}'),
-          '$.' || json_quote(json_extract(snapshot.value,'$.id'))) IS NOT json_extract(snapshot.value,'$.entry')
-      ) THEN COALESCE((SELECT json FROM live_state WHERE id='all'),'{}') ELSE NULL END, ?
-      ON CONFLICT(id) DO UPDATE SET json=excluded.json`,
-    params: [JSON.stringify(ids.map(id => ({ id, entry: previous[id] ?? null }))), now],
-  };
+interface LiveSnapshot { previous: LiveState; ids: string[] }
+export interface MonitorWrite {
+  sql: string;
+  params: unknown[];
+  liveSnapshot?: LiveSnapshot;
 }
 
 export async function lockLiveSnapshots(tx: DBAdapter, previous: LiveState, ids: string[]): Promise<void> {
@@ -120,17 +114,45 @@ export function monitorSnapshotGuard(monitors: Monitor[], now: number): { sql: s
   };
 }
 
-export function guardMonitorWrites(monitors: Monitor[], now: number, writes: { sql: string; params: unknown[] }[]): { sql: string; params: unknown[] }[] {
-  if (!monitors.length) return writes;
-  const index = writes.findIndex(write => write.sql === liveStateSQL.d1.merge);
-  if (index < 0) return [monitorSnapshotGuard(monitors, now), ...writes];
+export function guardMonitorWrites(monitors: Monitor[], now: number, writes: MonitorWrite[], snapshot?: LiveSnapshot): MonitorWrite[] {
   const mismatch = CHECK_FIELDS.map(field => `m.${field} IS NOT json_extract(snapshot.value, '$.${field}')`).join(' OR ');
-  return writes.map((write, i) => i !== index ? write : {
-    sql: write.sql.replace('VALUES (?, ?, ?)', `VALUES (?, CASE WHEN NOT EXISTS (
+  const guard = (live?: LiveSnapshot) => {
+    const conditions = [`NOT ${INVALID_D1_LIVE_STATE}`];
+    const params: unknown[] = [];
+    if (monitors.length) {
+      conditions.push(`NOT EXISTS (
       SELECT 1 FROM json_each(?) snapshot LEFT JOIN monitors m ON m.id=json_extract(snapshot.value, '$.id')
       WHERE m.id IS NULL OR ${mismatch}
-    ) THEN ? ELSE NULL END, ?)`),
-    params: [write.params[0], JSON.stringify(monitors), write.params[1], write.params[2]],
+    )`);
+      params.push(JSON.stringify(monitors));
+    }
+    if (live) {
+      conditions.push(`NOT EXISTS (
+        SELECT 1 FROM json_each(?) snapshot
+        WHERE json_extract(COALESCE((SELECT json FROM live_state WHERE id='all'),'{}'),
+          '$.' || json_quote(json_extract(snapshot.value,'$.id'))) IS NOT json_extract(snapshot.value,'$.entry')
+      )`);
+      params.push(JSON.stringify(live.ids.map(id => ({ id, entry: live.previous[id] ?? null }))));
+    }
+    return { condition: conditions.join(' AND '), params };
+  };
+  if (!writes.some(write => write.sql === liveStateSQL.d1.merge)) {
+    if (!monitors.length && !snapshot) return writes;
+    const { condition, params } = guard(snapshot);
+    return [{
+      sql: `INSERT INTO live_state(id,json,updated_at)
+        SELECT 'all', CASE WHEN ${condition} THEN COALESCE((SELECT json FROM live_state WHERE id='all'),'{}') ELSE NULL END, ?
+        ON CONFLICT(id) DO UPDATE SET json=excluded.json`,
+      params: [...params, now],
+    }, ...writes];
+  }
+  return writes.map(write => {
+    if (write.sql !== liveStateSQL.d1.merge) return write;
+    const { condition, params } = guard(write.liveSnapshot ?? snapshot);
+    return {
+      sql: write.sql.replace('VALUES (?, ?, ?)', `VALUES (?, CASE WHEN ${condition} THEN ? ELSE NULL END, ?)`),
+      params: [write.params[0], ...params, write.params[1], write.params[2]],
+    };
   });
 }
 
@@ -157,7 +179,7 @@ export async function commitMonitorWrites(db: DBAdapter, monitor: Monitor, now: 
     return;
   }
   try {
-    await db.commit([liveSnapshotGuard(previous, [monitor.id], now), ...guardMonitorWrites([monitor], now, writes)]);
+    await db.commit(guardMonitorWrites([monitor], now, writes, { previous, ids: [monitor.id] }));
   } catch (error) {
     if (String(error).includes('NOT NULL constraint failed: live_state.json')) throw new MonitorChanged();
     throw error;
@@ -184,6 +206,7 @@ export async function deleteMonitor(env: Env, id: string): Promise<{ numId: numb
     { sql: sql.deletePendingNotifications, params: [id] },
     { sql: sql.removeLiveEntry, params: [db.type === 'postgres' ? id : '$.' + JSON.stringify(id)] },
   ]);
+  invalidateVisibilityRevisionCache(env);
   if (changes[0] === 0) return null;
   invalidateConfig();
   invalidateLive();

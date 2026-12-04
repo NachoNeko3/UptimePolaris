@@ -46,7 +46,7 @@ export default { async fetch(request, env, ctx) {
 }};`,
   },
   bundle: true, write: false, format: 'esm', platform: 'neutral', target: 'es2022',
-  external: ['cloudflare:sockets'], logLevel: 'error',
+  external: ['cloudflare:sockets', 'cloudflare:workers'], logLevel: 'error',
   plugins: [{ name: 'no-postgres', setup(builder) {
     builder.onResolve({ filter: /^postgres$/ }, () => ({ path: 'postgres', namespace: 'fixture' }));
     builder.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export default function() { throw new Error("Unexpected database connection"); }' }));

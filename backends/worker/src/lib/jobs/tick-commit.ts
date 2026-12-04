@@ -1,10 +1,10 @@
 import type { Monitor } from '../../types';
 import type { DBAdapter } from '../db/adapter';
-import { lockMonitorSnapshots, MonitorChanged, guardMonitorWrites } from '../monitor/writes';
+import { lockMonitorSnapshots, MonitorChanged, guardMonitorWrites, type MonitorWrite } from '../monitor/writes';
 
 export class TickLeaseLost extends Error {}
 export interface TickWriteBatch {
-  writes: { sql: string; params: unknown[] }[];
+  writes: MonitorWrite[];
   monitors: Monitor[];
   checks: ((tx: DBAdapter) => Promise<void>)[];
   afterCommit: (() => void | Promise<void>)[];
@@ -15,10 +15,11 @@ export async function commitTickWrites(
   db: DBAdapter,
   owner: string,
   now: number,
-  writes: { sql: string; params: unknown[] }[],
+  writes: MonitorWrite[],
   monitors: Monitor[] = [],
   checks: ((tx: DBAdapter) => Promise<void>)[] = [],
 ): Promise<void> {
+  if (!writes.length) return;
   if (db.type === 'd1') {
     try {
       // 租约失效时触发非空约束，使整个 D1 批次回滚。

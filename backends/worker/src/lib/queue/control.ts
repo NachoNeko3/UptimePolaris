@@ -2,6 +2,7 @@ import type { CheckQueueErrorCode, CheckQueueMessage, CheckQueueStatus, CheckQue
 import type { DBAdapter } from '../db/adapter';
 import type { Env } from '../../types';
 import { getDB } from '../db/factory';
+import { databaseIdentity } from '../db/setup-control';
 import { parseQueueMessage } from './messages';
 
 export interface QueueControl {
@@ -19,12 +20,32 @@ export class QueueError extends Error {
   constructor(readonly code: CheckQueueErrorCode, readonly status: 400 | 409 | 503 = 503) { super(code); }
 }
 export interface QueueSnapshot { state: QueueControl; revision: string }
+interface QueueCacheEntry { at: number; snapshot?: QueueSnapshot }
+let d1QueueCache = new WeakMap<D1Database, QueueCacheEntry>();
+const postgresQueueCache = new Map<string, QueueCacheEntry>();
+
+export function invalidateQueueCache(env?: Env): void {
+  if (!env) {
+    d1QueueCache = new WeakMap();
+    postgresQueueCache.clear();
+    return;
+  }
+  const key = databaseIdentity(env);
+  if (typeof key === 'string') postgresQueueCache.delete(key);
+  else d1QueueCache.delete(key);
+}
 export function queueSql(db: Pick<DBAdapter, 'type'>, query: string): string {
   let n = 0;
   return db.type === 'postgres' ? query.replace(/\?/g, () => `$${++n}`) : query;
 }
 
-export async function loadQueue(env: Env): Promise<QueueSnapshot> {
+export async function loadQueue(env: Env, options: { fresh?: boolean } = {}): Promise<QueueSnapshot> {
+  const key = databaseIdentity(env), now = Date.now();
+  const cached = typeof key === 'string' ? postgresQueueCache.get(key) : d1QueueCache.get(key);
+  if (!options.fresh && cached?.snapshot && now >= cached.at && now - cached.at < 60_000) return structuredClone(cached.snapshot);
+  const entry: QueueCacheEntry = { at: now };
+  if (typeof key === 'string') postgresQueueCache.set(key, entry);
+  else d1QueueCache.set(key, entry);
   try {
     const row = await getDB(env).queryOne<{ json: string; revision: string }>('SELECT json,revision FROM check_queue_control WHERE id=1');
     if (!row) throw new QueueError('schema_required');
@@ -35,7 +56,8 @@ export async function loadQueue(env: Env): Promise<QueueSnapshot> {
       if (!batch || !parseQueueMessage(batch.message) || batch.message.type !== 'checks' || batch.message.id !== id ||
           (batch.sentAt !== null && !Number.isSafeInteger(batch.sentAt))) throw new QueueError('storage_unavailable');
     }
-    return { state, revision: row.revision };
+    entry.snapshot = { state, revision: row.revision };
+    return structuredClone(entry.snapshot);
   } catch (error) {
     if (error instanceof QueueError) throw error;
     if ((error as { code?: string }).code === '42P01' || /no such table: check_queue_control/.test(String(error))) {

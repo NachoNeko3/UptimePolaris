@@ -5,6 +5,7 @@ export function workerBundlePlugins() {
     {
       name: 'stub-workers-modules',
       setup(b) {
+        b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'cloudflare:workers', external: true }));
         b.onResolve({ filter: /^cloudflare:sockets$/ }, () => ({
           path: 'sockets',
           namespace: 'stub',

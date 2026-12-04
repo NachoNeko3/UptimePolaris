@@ -3,10 +3,11 @@ import { HostValidationError, validateAgentLatencyPresets, validateHostPatch, va
 import type { Env } from '../../types';
 import { getDB } from '../db/factory';
 import { deploymentEnv } from '../db/setup-control';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { loadFleet } from './fleet';
 import { hostSQL } from './host-monitor';
-import { latencyTarget, loadLatencyTargets } from './latency';
+import { invalidateLatencyTargetsCache, latencyTarget, loadLatencyTargets } from './latency';
+import { invalidateAgentTokenCache } from './registry';
 
 export const hostRoutes = new Hono<{ Bindings: Env }>();
 hostRoutes.use('/api/admin/*', async (c, next) => {
@@ -35,6 +36,8 @@ hostRoutes.on(['PUT', 'PATCH'], '/api/admin/agents/:id', async c => {
   const entries = Object.entries(patch);
   await db.commit([{ sql: hostSQL(db, `UPDATE agents SET ${entries.map(([key]) => `${key}=?`).join(',')},updated_at=? WHERE id=?`),
     params: [...entries.map(([, value]) => typeof value === 'boolean' ? Number(value) : value), now, id] }, visibilityRevisionWrite(now, db.type === 'postgres')]);
+  invalidateVisibilityRevisionCache(c.env);
+  invalidateAgentTokenCache(c.env, { id });
   return c.json({ ok: true, agent: (await loadFleet(c.env, now)).find(row => row.id === id) });
 });
 hostRoutes.get('/api/admin/agent-latency-targets', async c => c.json({ targets: await loadLatencyTargets(c.env) }));
@@ -56,11 +59,15 @@ hostRoutes.on(['POST', 'PUT'], ['/api/admin/agent-latency-targets', '/api/admin/
   const write = id ? { sql: hostSQL(db, `UPDATE agent_latency_targets SET ${fields.map(key => `${key}=?`).join(',')} WHERE id=?`), params: [...params, id] }
     : { sql: hostSQL(db, `INSERT INTO agent_latency_targets(${fields.join(',')},id) VALUES (${[...fields,'id'].map(() => '?').join(',')})`), params: [...params, target.id] };
   await db.commit([write, ...(id ? [{ sql: hostSQL(db, "UPDATE agent_probe_jobs SET state='expired' WHERE latency_target_id=? AND state IN ('pending','leased')"), params: [id] }] : []), visibilityRevisionWrite(Math.floor(Date.now() / 1000), db.type === 'postgres')]);
+  invalidateVisibilityRevisionCache(c.env);
+  invalidateLatencyTargetsCache(c.env);
   return c.json({ target }, id ? 200 : 201);
 });
 hostRoutes.delete('/api/admin/agent-latency-targets/:id', async c => {
   const db = getDB(c.env), id = c.req.param('id');
   const result = await db.commit([{ sql: hostSQL(db, 'DELETE FROM agent_latency_targets WHERE id=?'), params: [id] }, visibilityRevisionWrite(Math.floor(Date.now() / 1000), db.type === 'postgres')]);
+  invalidateVisibilityRevisionCache(c.env);
+  invalidateLatencyTargetsCache(c.env);
   if (!result[0]) return c.json({ error: 'latency_target_not_found' }, 404);
   return c.json({ ok: true });
 });

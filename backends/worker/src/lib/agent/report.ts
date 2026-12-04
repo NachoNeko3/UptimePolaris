@@ -5,8 +5,9 @@ import { getDB, withDBScope } from '../db/factory';
 import { agentSummaryWrites, writeAgentHistory } from './history';
 import type { DBAdapter } from '../db/adapter';
 import { agentLiveSQL } from '../db/sql/agent';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { asBasicReportParams, asReportParams, type AgentRpcFrame } from './protocol';
+import { invalidateAgentTokenCache } from './registry';
 
 export function isSupportedFrame(frame: unknown): frame is AgentRpcFrame {
   if (!frame || typeof frame !== 'object') return false;
@@ -90,7 +91,11 @@ async function handleBasicReport(
   monitorId: string,
   p: import('./protocol').BasicReportParams,
 ): Promise<boolean> {
-  return (await withAgentWrite(env, monitorId, db => persistBasicReport(db, monitorId, p))) === true;
+  return withDBScope(env, async scopedEnv => {
+    const applied = await withAgentWrite(scopedEnv, monitorId, db => persistBasicReport(db, monitorId, p));
+    if (applied) invalidateAgentTokenCache(scopedEnv, { id: monitorId });
+    return applied === true;
+  });
 }
 
 async function persistBasicReport(
@@ -127,10 +132,13 @@ async function handleReport(
   agentId: string,
   p: import('./protocol').ReportParams,
 ): Promise<boolean> {
-  const result = await withAgentWrite(env, agentId, db => persistReport(db, agentId, p));
-  if (!result || (!result.advanced && result.inserted.length === 0)) return false;
-  writeAgentHistory(env, agentId, p, result.advanced, result.inserted);
-  return true;
+  return withDBScope(env, async scopedEnv => {
+    const result = await withAgentWrite(scopedEnv, agentId, db => persistReport(db, agentId, p));
+    if (result?.visibilityChanged) invalidateVisibilityRevisionCache(scopedEnv);
+    if (!result || (!result.advanced && result.inserted.length === 0)) return false;
+    writeAgentHistory(scopedEnv, agentId, p, result.advanced, result.inserted);
+    return true;
+  });
 }
 
 async function persistReport(
@@ -146,7 +154,7 @@ async function persistReport(
   const history = agentSummaryWrites(db.type, agentId, p, now);
   if (previous.reported_at !== null && observedAt <= previous.reported_at) {
     const counts = await writeBatch(db, history);
-    return { advanced: false, inserted: history.filter((_, i) => counts[i] > 0).map(write => write.row) };
+    return { advanced: false, inserted: history.filter((_, i) => counts[i] > 0).map(write => write.row), visibilityChanged: false };
   }
   const interfacesJson = p.interfaces == null ? null : JSON.stringify(p.interfaces);
   const mountsJson = p.mounts == null ? null : JSON.stringify(p.mounts);
@@ -186,5 +194,6 @@ async function persistReport(
   return {
     advanced: counts[traffic.length] > 0,
     inserted: history.filter((_, i) => counts[traffic.length + 1 + i] > 0).map(write => write.row),
+    visibilityChanged: revision.length > 0,
   };
 }

@@ -7,7 +7,7 @@ import { workerBundlePlugins } from '../helpers/bundle-worker.mjs';
 const bundle = await build({
   stdin: { resolveDir: process.cwd(), loader: 'ts', contents: `
     export { pollAgentProbeJobs, latestAgentProbeObservation, pruneAgentProbeJobs } from './backends/worker/src/lib/agent/probes';
-    export { pollLatencyJobs, latencySummaries } from './backends/worker/src/lib/agent/latency';
+    export { pollLatencyJobs, latencySummaries, invalidateLatencyTargetsCache } from './backends/worker/src/lib/agent/latency';
     export { commandsSQL } from './backends/worker/src/lib/db/sql/commands';
   ` },
   bundle: true, write: false, format: 'esm', platform: 'node', logLevel: 'error',
@@ -59,6 +59,7 @@ try {
     assert.doesNotMatch(details, /SCAN (?:agent_probe_jobs|agent_commands|agent_latency_samples|machine_history|agent_host_alerts)\b/, name);
     assert.doesNotMatch(details, allowTieSort ? /USE TEMP B-TREE FOR ORDER BY/ : /USE TEMP B-TREE/, name);
     console.log(`PLAN ${name}: ${details}`);
+    return details;
   }
   await plan('monitor poll', calls.find(q => q.sql.startsWith('SELECT run_id, monitor_id')), 'idx_agent_probe_jobs_active');
   await plan('command poll', { sql: runtime.commandsSQL.d1.pollable, params: [agent.id, 3, 3600, now, now, 4] }, 'idx_agent_commands_active');
@@ -70,12 +71,23 @@ try {
   await plan('host alert retention', { sql: 'DELETE FROM agent_host_alerts WHERE created_at<?', params: [now] }, 'idx_agent_host_alerts_created');
   await plan('machine history retention', { sql: 'DELETE FROM machine_history WHERE bucket_ts<?', params: [now] }, 'idx_machine_history_bucket');
 
+  for (const [name, query, index] of [
+    ['active monitors', { sql: 'SELECT * FROM monitors WHERE active = 1 ORDER BY created_at' }, 'idx_monitors_active_created'],
+    ['active agents', { sql: 'SELECT * FROM agents WHERE active = 1' }, 'idx_agents_active'],
+    ['terminal commands', { sql: runtime.commandsSQL.d1.pruneOld, params: [now - 86400] }, 'idx_agent_commands_terminal'],
+  ]) {
+    const details = await plan(name, query, index);
+    assert.doesNotMatch(details, /\bSCAN\b/, name);
+  }
+  assert.equal(await db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'idx_agent_probe_jobs_latest'").first(), null);
+
   await db.prepare('INSERT INTO agents(id,name,token,created_at,updated_at) VALUES(?,?,?,?,?)').bind(agent.id, 'Read agent', 'read-token', now, now).run();
   await db.prepare('INSERT INTO monitors(id,name,type,target,created_at,updated_at) VALUES(?,?,?,?,?,?)').bind(monitor.id, 'Read monitor', 'tcp', 'example.com:443', now, now).run();
   await db.prepare('INSERT INTO monitors(id,name,type,target,active,created_at,updated_at) VALUES(?,?,?,?,0,?,?)').bind('paused-monitor', 'Paused', 'tcp', 'example.com:443', now, now).run();
   const stamp = new Date(now * 1000).toISOString();
   await db.prepare('INSERT INTO agent_latency_targets(id,name,protocol,host,port,created_at,updated_at) VALUES(?,?,?,?,?,?,?)')
     .bind('read-target', 'Read target', 'tcp', 'example.com', 443, stamp, stamp).run();
+  runtime.invalidateLatencyTargetsCache(env);
   const jobs = [
     ['expired-old', 'expired', now - 3601, 60, null, null, monitor.id, null],
     ['expired-boundary', 'expired', now - 3600, 60, null, null, monitor.id, null],

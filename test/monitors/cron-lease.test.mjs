@@ -56,6 +56,7 @@ function withDB(env, mode) {
       };
       if (property !== 'prepare') return Reflect.get(db, property, db);
       return (sql) => {
+        mode.sql?.push(sql);
         const monitorRead = sql.startsWith('SELECT * FROM monitors');
         const renew = sql.startsWith('UPDATE cron_tick_lease SET lease_until');
         const release = sql.includes('SET owner = NULL');
@@ -87,6 +88,12 @@ export default { async fetch(request, env) {
     try { return Response.json(await runTick(withDB(env, mode), now)); }
     catch (error) { return Response.json({ error: String(error) }, { status: 500 }); }
   }
+  if (url.pathname === '/__fast') {
+    wallNow = now * 1000;
+    const mode = { sql: [], renewals: 0, onRenew() { this.renewals++; } };
+    const tick = await runTick(withDB(env, mode), now);
+    return Response.json({ tick, sql: mode.sql, renewals: mode.renewals });
+  }
   if (url.pathname === '/__atomic') {
     if (url.searchParams.has('reset')) globalThis.__aePoints.length = 0;
     wallNow = now * 1000;
@@ -111,14 +118,14 @@ export default { async fetch(request, env) {
     let renewals = 0;
     let signalRenewed;
     const renewed = new Promise((resolve) => { signalRenewed = resolve; });
-    const slow = runTick(withDB(env, { onRenew: () => { if (++renewals >= 3) signalRenewed(); } }), now);
+    const slow = runTick(withDB(env, { onRenew: () => { if (++renewals >= 1) signalRenewed(); } }), now);
     await Promise.race([gate.startedPromise, delay(5000).then(() => { throw new Error('probe barrier was not reached'); })]);
     wallNow += 50000;
     await Promise.race([renewed, delay(20000).then(() => { throw new Error('periodic lease renewal was not observed'); })]);
     wallNow += 20000;
     const contender = await runTick(env, now);
     gate.release();
-    return Response.json({ slow: await slow, contender });
+    return Response.json({ slow: await slow, contender, renewals });
   }
   if (url.pathname === '/__lost-race') {
     const oldGate = probeGate();
@@ -347,7 +354,13 @@ try {
 
   const failed = await mf.dispatchFetch(`http://localhost/__tick?now=${minute}&fail=1`);
   assert.equal(failed.status, 500);
-  assert.equal((await request(`/__tick?now=${minute}`)).status, 'completed');
+  const fast = await request(`/__fast?now=${minute}`);
+  assert.equal(fast.tick.status, 'completed');
+  assert.equal(fast.renewals, 0, 'fast ticks never renew the lease');
+  assert.equal(fast.sql.filter(sql => sql.includes('SET owner = NULL')).length, 1);
+  assert.equal(fast.sql.filter(sql => sql.startsWith('INSERT INTO cron_tick_lease')).length, 2, 'claim plus the atomic commit guard');
+  assert.equal(fast.sql.filter(sql => sql.startsWith('INSERT INTO live_state')).length, 1, 'live snapshot and monitor guards share the merge');
+  assert.equal(fast.sql.filter(sql => /FROM push_heartbeats|FROM agents m LEFT JOIN machine_live/.test(sql)).length, 0, 'worker-only monitors skip push and probe-agent reads');
 
   const raceMinute = minute + 60;
   const race = await request(`/__race?now=${raceMinute}`);
@@ -375,6 +388,7 @@ try {
   const slowRace = await request(`/__slow-race?now=${slowMinute}`);
   assert.equal(slowRace.slow.status, 'completed');
   assert.equal(slowRace.contender.reason, 'leased');
+  assert(slowRace.renewals >= 1, 'a blocked probe must trigger periodic renewal');
 
   const lostMinute = minute + 360;
   const lostRace = await request(`/__lost-race?now=${lostMinute}`);

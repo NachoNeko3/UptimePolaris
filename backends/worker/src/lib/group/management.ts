@@ -4,8 +4,9 @@ import type { Env } from '../../types';
 import type { ManagedGroup, GroupType } from '../../../../../shared/groups';
 import { getDB } from '../db/factory';
 import { agentPresentationEnabled } from '../presentation/store';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { invalidateConfig } from '../monitor/store';
+import { invalidateAgentTokenCache } from '../agent/registry';
 
 // 同名监控分组与 Agent 分组合并展示，写入仍保留各自的 ID 和作用域。
 // Display same-name monitor and Agent groups together while retaining separate IDs and write scopes.
@@ -167,6 +168,8 @@ groupManagementRoutes.on(
     }
     try {
       await db.commit([...writes, visibilityRevisionWrite(now, pg)]);
+      if (current?.agentId && !agent) invalidateAgentTokenCache(c.env);
+      invalidateVisibilityRevisionCache(c.env);
     } catch (error) {
       if (
         (error as { code?: string }).code === '23505' ||
@@ -203,6 +206,8 @@ groupManagementRoutes.delete('/api/admin/groups/:key', async (c) => {
     ...writes,
     visibilityRevisionWrite(Math.floor(Date.now() / 1000), pg),
   ]);
+  if (scope !== 'monitor' && group.agentId) invalidateAgentTokenCache(c.env);
+  invalidateVisibilityRevisionCache(c.env);
   invalidateConfig();
   return c.json({ ok: true });
 });
@@ -299,6 +304,10 @@ groupManagementRoutes.put('/api/admin/groups/:key/members', async (c) => {
   const failure = pg
     ? await db.transaction((tx) => write(tx, true))
     : await write(db, false);
+  if (body.kind === 'agent') {
+    for (const agentId of ids) invalidateAgentTokenCache(c.env, { id: agentId });
+  }
+  invalidateVisibilityRevisionCache(c.env);
   if (failure)
     return c.json({ error: failure }, failure === 'not_found' ? 404 : 409);
   invalidateConfig();

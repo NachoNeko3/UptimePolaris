@@ -17,7 +17,7 @@ import {
   type RingHeartbeat,
   type Status,
 } from '../../types';
-import { latestAgentProbeObservation, loadProbeAgentStates, monitorProbeSource, probeAgentAvailable, scheduleAgentProbeJobs } from '../agent/probes';
+import { latestAgentProbeObservation, loadProbeAgentStates, monitorProbeSource, monitorProbeSources, probeAgentAvailable, scheduleAgentProbeJobs } from '../agent/probes';
 import { rollupAgentMetrics } from '../agent/rollup';
 import { beginAnalyticsBatch, writeHeartbeat, writeHeartbeatBatch } from '../analytics-engine';
 import { runAiTick } from '../ai/runtime';
@@ -47,7 +47,7 @@ import {
   prepareAvailabilityDayWrites,
   prepareHeartbeatWrites,
 } from '../monitor/store';
-import { commitMonitorWrites, liveSnapshotGuard, lockLiveSnapshots, MonitorChanged } from '../monitor/writes';
+import { commitMonitorWrites, lockLiveSnapshots, MonitorChanged } from '../monitor/writes';
 import { prepareNotificationOutbox, retryPending } from '../notification/dispatch';
 import type { NotifyEvent } from '../notification/message';
 import { monitorNotificationIds } from '../../../../../shared/notification-routing';
@@ -143,6 +143,7 @@ async function runTickScoped(
   beginAnalyticsBatch(env);
   const owner = crypto.randomUUID();
   const minute = Math.floor(now / 60) * 60;
+  let lastRenewedAt = Math.floor(Date.now() / 1000);
   if (!(await claimTickLease(env, owner, minute))) {
     const db = getDB(env);
     const state = await db.queryOne<{ owner: string | null; lease_until: number; completed_minute: number }>(
@@ -154,21 +155,27 @@ async function runTickScoped(
   let ownershipLost = false;
   let completed = false;
   let renewalInFlight: Promise<void> | null = null;
-  const renewal = setInterval(() => {
-    if (renewalInFlight || ownershipLost) return;
-    renewalInFlight = renewTickLease(env, owner).then((owned) => {
+  const renew = () => {
+    const renewedAt = Math.floor(Date.now() / 1000);
+    return renewalInFlight ??= renewTickLease(env, owner).then((owned) => {
       if (!owned) ownershipLost = true;
+      else lastRenewedAt = renewedAt;
     }).catch(() => {
       ownershipLost = true;
     }).finally(() => {
       renewalInFlight = null;
     });
+  };
+  const renewal = setInterval(() => {
+    if (renewalInFlight || ownershipLost) return;
+    void renew();
   }, TICK_RENEW_MS);
   const ensureOwned = async () => {
-    if (ownershipLost || !(await renewTickLease(env, owner))) {
-      ownershipLost = true;
-      throw new TickLeaseLost();
-    }
+    if (ownershipLost) throw new TickLeaseLost();
+    if (renewalInFlight) await renewalInFlight;
+    const wallNow = Math.floor(Date.now() / 1000);
+    if (!ownershipLost && (wallNow < lastRenewedAt || wallNow - lastRenewedAt >= Math.floor(TICK_LEASE_SECONDS / 3))) await renew();
+    if (ownershipLost) throw new TickLeaseLost();
   };
 
   let outcome: TickResult = { status: 'completed' };
@@ -185,7 +192,7 @@ async function runTickScoped(
     }
     clearInterval(renewal);
     if (renewalInFlight) await renewalInFlight;
-    completed = !ownershipLost && await renewTickLease(env, owner);
+    completed = !ownershipLost;
     if (!completed) {
       ownershipLost = true;
       outcome = { status: 'skipped', reason: 'lease_lost' };
@@ -231,8 +238,9 @@ export async function runClaimedTick(env: Env, now: number, tickOwner: string, e
   const monitors = (await loadMonitors(env)).filter(m=>(options.ids?options.ids.has(m.id):options.passiveOnly?!isQueueMonitor(m):true)&&(!options.batch||isQueueMonitor(m)));
   if (!options.batch) { await scheduleLatencyJobs(env, now); await checkHostAlerts(env, now); }
   if (monitors.length === 0) return;
-  const probeAgents = options.batch?new Map():await loadProbeAgentStates(env);
-  if(!options.batch)await scheduleAgentProbeJobs(env, monitors, now, probeAgents);
+  const needsProbeAgents = !options.batch && monitors.some(m => m.active && isActiveProbeType(m.type) && monitorProbeSources(m).some(source => source.type === 'agent'));
+  const probeAgents = needsProbeAgents ? await loadProbeAgentStates(env) : new Map();
+  if (needsProbeAgents) await scheduleAgentProbeJobs(env, monitors, now, probeAgents);
   await ensureOwned();
 
   // Bypass the isolate cache: a stale `ts` makes a just-run monitor due again,
@@ -334,8 +342,7 @@ export async function runClaimedTick(env: Env, now: number, tickOwner: string, e
     for (const entry of Object.values(next)) entry.revision = crypto.randomUUID();
     const snapshotIds = Object.keys(next);
     const writes = [
-      ...(db.type === 'd1' ? [liveSnapshotGuard(live, snapshotIds, now)] : []),
-      { sql: liveStateSQL[db.type].merge, params: ['all', JSON.stringify(next), Math.floor(Date.now() / 1000)] },
+      ...(snapshotIds.length ? [{ sql: liveStateSQL[db.type].merge, params: ['all', JSON.stringify(next), Math.floor(Date.now() / 1000)], liveSnapshot: { previous: live, ids: snapshotIds } }] : []),
       ...await prepareAvailabilityDayWrites(env, completedDays, Math.floor(Date.now() / 1000)),
       ...await prepareHeartbeatWrites(env, ring, live),
       ...agentAlerts.map((alert) => ({
@@ -344,7 +351,7 @@ export async function runClaimedTick(env: Env, now: number, tickOwner: string, e
       })),
       ...outbox,
     ];
-    await commitTickWrites(getDB(env), tickOwner, Math.floor(Date.now() / 1000), writes, monitors, [tx => lockLiveSnapshots(tx, live, snapshotIds)]);
+    if (writes.length) await commitTickWrites(getDB(env), tickOwner, Math.floor(Date.now() / 1000), writes, monitors, [tx => lockLiveSnapshots(tx, live, snapshotIds)]);
     invalidateLive();
     if (alertEvents.length&&!options.deferNotifications) await retryPending(env, Math.floor(Date.now() / 1000), externalBudget, 10);
     console.log(JSON.stringify({
@@ -359,14 +366,7 @@ export async function runClaimedTick(env: Env, now: number, tickOwner: string, e
     return;
   }
 
-  /**
-   * Every push monitor's last heartbeat, in one primary-key read.
-   * Unconditional so the loop needs no second "which monitors are passive"
-   * branch; this is also why the public push endpoint writes its own row
-   * instead of `live_state`.
-   * 一次读取所有 Push 心跳；公共端点写独立行而非 live_state。
-   */
-  const pushHeartbeats = await loadPushHeartbeats(env);
+  const pushHeartbeats = probeDue.some(m => m.type === 'push') ? await loadPushHeartbeats(env) : new Map();
   const pendingPushes = await pendingExternalMonitors(env, probeDue.filter(m => m.type === 'push' && !pushHeartbeats.has(m.id)));
 
   /**
@@ -557,8 +557,7 @@ export async function runClaimedTick(env: Env, now: number, tickOwner: string, e
   for (const entry of Object.values(next)) entry.revision = crypto.randomUUID();
   const snapshotIds = Object.keys(next);
   const commitWrites = [
-    ...(db.type === 'd1' ? [liveSnapshotGuard(live, snapshotIds, nowSec)] : []),
-    { sql: liveStateSQL[db.type].merge, params: ['all', JSON.stringify(next), nowSec] },
+    ...(snapshotIds.length ? [{ sql: liveStateSQL[db.type].merge, params: ['all', JSON.stringify(next), nowSec], liveSnapshot: { previous: live, ids: snapshotIds } }] : []),
     ...await prepareAvailabilityDayWrites(env, completedDays, nowSec),
     ...await prepareHeartbeatWrites(env, ring, live),
     ...eventWrites,
@@ -583,7 +582,7 @@ export async function runClaimedTick(env: Env, now: number, tickOwner: string, e
     writeHeartbeatBatch(env, historyPoints, nowSec);
   }};
   if(options.batch){options.batch.writes.push(...commitWrites);options.batch.checks.push(tx => lockLiveSnapshots(tx, live, snapshotIds));options.batch.monitors.push(...monitors);options.batch.afterCommit.push(publish);return;}
-  await commitTickWrites(getDB(env), tickOwner, Math.floor(Date.now() / 1000), commitWrites, monitors, [tx => lockLiveSnapshots(tx, live, snapshotIds)]);
+  if (commitWrites.length) await commitTickWrites(getDB(env), tickOwner, Math.floor(Date.now() / 1000), commitWrites, monitors, [tx => lockLiveSnapshots(tx, live, snapshotIds)]);
   publish();
 
   /** Send eligible outbox notifications after live state, history and transitions commit together. / 实时状态、历史和状态变化一起提交后，发送符合条件的发件箱通知。 */

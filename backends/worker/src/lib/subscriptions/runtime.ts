@@ -5,6 +5,7 @@ import { mergeSubscriptionItem, subscriptionItemView, subscriptionTransition } f
 import { SubscriptionError, type Subscription, type SubscriptionItem, type SubscriptionSourceItem } from '../../../../../shared/subscriptions';
 import type { Env } from '../../types';
 import { getDB } from '../db/factory';
+import { databaseIdentity } from '../db/setup-control';
 import type { ExternalRequestBudget } from '../http/request-budget';
 import { prepareNotificationOutbox } from '../notification/dispatch';
 import type { NotifyEvent } from '../notification/message';
@@ -12,7 +13,7 @@ import { loadPresentation } from '../presentation/store';
 import { alertsSuppressed } from '../settings/maintenance';
 import { subscriptionTransport, type StoredSubscriptionConfig } from './config';
 import { decryptSubscriptionSecrets } from './credentials';
-import { SubscriptionStore } from './store';
+import { SubscriptionStore, hasEnabledSubscriptions, invalidateEnabledSubscriptions } from './store';
 import { readResponseCache, responseCacheWrites } from './response-cache';
 
 export interface SubscriptionRun {
@@ -168,9 +169,44 @@ export async function runSubscription(env: Env, id: string, force = false, trans
   return complete();
 }
 
+interface CleanupCacheEntry { at: number }
+let d1CleanupCache = new WeakMap<D1Database, CleanupCacheEntry>();
+const postgresCleanupCache = new Map<string, CleanupCacheEntry>();
+
+export function resetSubscriptionRuntimeCache(env?: Env): void {
+  invalidateEnabledSubscriptions(env);
+  if (!env) {
+    d1CleanupCache = new WeakMap();
+    postgresCleanupCache.clear();
+    return;
+  }
+  const key = databaseIdentity(env);
+  if (typeof key === 'string') postgresCleanupCache.delete(key);
+  else d1CleanupCache.delete(key);
+}
+
+export async function cleanupDueSubscriptionDocuments(env: Env): Promise<void> {
+  const key = databaseIdentity(env), now = Math.floor(Date.now() / 1000);
+  const cached = typeof key === 'string' ? postgresCleanupCache.get(key) : d1CleanupCache.get(key);
+  if (cached && now >= cached.at && now - cached.at < 900) return;
+  const entry = { at: now };
+  if (typeof key === 'string') postgresCleanupCache.set(key, entry);
+  else d1CleanupCache.set(key, entry);
+  const store = new SubscriptionStore(getDB(env));
+  try {
+    const expired = await store.db.queryOne(store.sql('SELECT id FROM subscription_documents WHERE expires_at>0 AND expires_at<=? LIMIT 1'), [now]);
+    if (expired) await store.cleanup();
+  } catch (error) {
+    if (typeof key === 'string') postgresCleanupCache.delete(key);
+    else d1CleanupCache.delete(key);
+    throw error;
+  }
+}
+
 export async function runDueSubscriptions(env: Env, budget: ExternalRequestBudget): Promise<void> {
   const store = new SubscriptionStore(getDB(env)), now = Math.floor(Date.now() / 1000);
-  await store.cleanup();
+  await cleanupDueSubscriptionDocuments(env);
+  if (!await hasEnabledSubscriptions(env)) return;
   const rows = await store.db.query<{ id: string }>(store.sql('SELECT id FROM subscriptions WHERE enabled=1 AND next_due<=? AND lease_until<=? ORDER BY next_due LIMIT 4'), [now, now]);
   for (const row of rows) {
     if (budget.remaining < 2) break;

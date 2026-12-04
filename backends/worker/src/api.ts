@@ -22,7 +22,7 @@ import { overviewRoutes } from './lib/monitor/overview-routes';
 import { monitorRoutes } from './lib/monitor/routes';
 import { invalidateConfig } from './lib/monitor/store';
 import { notifyRoutes } from './lib/notification/routes';
-import { cachePublicResponse, invalidatePublicCache, publicCacheKey, publicVisibilityRevision, visibilityRevisionWrite } from './lib/public/cache';
+import { PUBLIC_CACHE_CONTROL, cachePublicResponse, invalidatePublicCache, invalidateVisibilityRevisionCache, publicCacheKey, publicCacheTags, publicVisibilityRevision, publicWritePurgeTags, purgePublicCacheTags, visibilityRevisionWrite } from './lib/public/cache';
 import { publicRoutes } from './lib/public/routes';
 import { settingsRoutes } from './lib/settings/routes';
 import { themeRoutes } from './lib/theme/routes';
@@ -85,7 +85,9 @@ api.use('/api/*', async (c, next) => {
   const response = c.res;
   if (response.status !== 200 || /(?:^|,)\s*no-store\b/i.test(response.headers.get('cache-control') ?? '')) return response;
   const headers = new Headers(response.headers);
-  headers.set('cache-control', 'public, max-age=0, s-maxage=15');
+  headers.set('cache-control', PUBLIC_CACHE_CONTROL);
+  const tags = publicCacheTags(c.req.url);
+  if (tags.length) headers.set('cache-tag', tags.join(','));
   headers.set('x-public-cache', 'MISS');
   const miss = new Response(response.clone().body, { status: response.status, statusText: response.statusText, headers });
   try { await cachePublicResponse(cache, key, miss); } catch {}
@@ -111,10 +113,12 @@ api.use('/api/*', async (c, next) => {
     const db = getDB(c.env);
     const revision = visibilityRevisionWrite(Math.floor(Date.now() / 1000), db.type === 'postgres');
     await db.execute(revision.sql, revision.params);
+    invalidateVisibilityRevisionCache(c.env);
     // Invalidate this isolate as well as the edge cache.
     // 同时使当前 isolate 和边缘缓存失效。
     if (path === '/api/admin/settings' || path.startsWith('/api/admin/settings/') || path.startsWith('/api/admin/agents/')) invalidateConfig();
     try { await invalidatePublicCache(caches.default, new URL(c.req.url).origin); } catch {}
+    await purgePublicCacheTags(c.executionCtx, publicWritePurgeTags(path));
   }
 });
 

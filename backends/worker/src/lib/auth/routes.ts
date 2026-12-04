@@ -11,7 +11,7 @@ import { getDB, withSelectedDatabase } from '../db/factory';
 import { databaseType, deployedDatabaseType } from '../db/setup-control';
 import { initializePostgres } from '../db/setup-postgres';
 import { abandonDatabaseClaim, claimDatabase, completedOperation, d1HasUsers, databaseClaimActive, deployedDatabase, discardPendingDatabase, finishDatabaseClaim, markAccountStarted, pendingDatabase, pendingDatabaseUrl, releaseDatabaseClaim, resetAccountStarted, saveDatabaseConfiguration, setupDatabaseOptions } from '../db/setup-control';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { MAX_AVATAR_BYTES, readAvatarImage, readAvatarInfo, removeAvatar, validAvatarImage, writeAvatar } from './avatar';
 import {
   EXTERNAL_LOGOUT_COOKIE,
@@ -408,6 +408,7 @@ authRoutes.post('/api/auth/setup', async (c) => {
         const session = await createSession(targetEnv, userId, c.req.header('user-agent') ?? null);
         const revision = visibilityRevisionWrite(Math.floor(Date.now() / 1000), type === 'postgres');
         await db.execute(revision.sql, revision.params);
+        invalidateVisibilityRevisionCache(targetEnv);
         failure = 'database_configuration_failed';
         try { await finishDatabaseClaim(targetEnv, claim.operation, claim.lease); }
         catch { if (!await completedOperation(targetEnv, claim.operation)) throw new Error('database_configuration_failed'); }

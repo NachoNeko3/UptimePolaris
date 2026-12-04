@@ -4,7 +4,7 @@ import type { Env } from '../../types';
 import { getDB } from '../db/factory';
 import type { DBAdapter } from '../db/adapter';
 import { pageMonitors, requestPage } from '../presentation/context';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { readBoundedBody } from '../http/binary';
 
 interface IncidentRow extends Omit<Incident, 'is_public' | 'monitor_ids' | 'updates'> { is_public: number; monitor_ids: string }
@@ -60,6 +60,7 @@ for (const mode of ['create', 'patch', 'update'] as IncidentMode[]) {
     }
     writes.push(visibilityRevisionWrite(now, db.type === 'postgres'));
     const counts = await db.commit(writes);
+    invalidateVisibilityRevisionCache(c.env);
     if (!counts[0]) return c.json({ error: 'not_found' }, 404);
     const row = (await incidentList(db)).find(i => i.id === id);
     if (!row) return c.json({ error: 'not_found' }, 404);
@@ -69,5 +70,6 @@ for (const mode of ['create', 'patch', 'update'] as IncidentMode[]) {
 incidentRoutes.delete('/api/admin/incidents/:id', async c => {
   const db = getDB(c.env);
   const counts = await db.commit([{ sql: incidentSQL(db, 'DELETE FROM incidents WHERE id=?'), params: [c.req.param('id')] }, visibilityRevisionWrite(Math.floor(Date.now()/1000), db.type === 'postgres')]);
+  invalidateVisibilityRevisionCache(c.env);
   return counts[0] ? c.json({ ok: true }) : c.json({ error: 'not_found' }, 404);
 });

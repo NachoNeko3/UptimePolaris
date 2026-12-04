@@ -2,8 +2,8 @@ import type { Env } from '../../types';
 import { themeInstallChecksum } from '../../../../../shared/theme-store';
 import { PAGE_KINDS } from '../../../../../shared/presentation';
 import { validateThemePageLayout } from '../../../../../shared/theme-layout';
-import { loadPresentation } from '../presentation/store';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidatePresentationCache, loadPresentation } from '../presentation/store';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { getDB } from '../db/factory';
 import { themeSQL } from '../db/sql/themes';
 import { isSafeThemePath, parseManifest, validOption, type ThemeManifest } from './manifest';
@@ -249,6 +249,8 @@ export async function installPackage(env: Env, bytes: Uint8Array, sourceUrl: str
         { sql: `UPDATE theme_versions SET installed_at=${arg(1)} WHERE id=${arg(2)} AND version=${arg(3)} AND EXISTS (SELECT 1 FROM presentation_state WHERE id='main' AND revision=${arg(4)})`, params: [leaseTime, manifest.id, versionKey, next] },
         visibilityRevisionWrite(now, pg, next),
       ]);
+      invalidateVisibilityRevisionCache(env);
+      invalidatePresentationCache(env);
       const offset = pg ? 1 : 0;
       if (changes[offset] === 1 && changes[offset + 2] === 1 && changes[offset + 3] === 1) { committed = true; break; }
       const conflict = await db.queryOne(`SELECT id FROM themes WHERE (id=${arg(1)} AND (short<>${arg(2)} OR deleting=1)) OR (short=${arg(2)} AND id<>${arg(1)})`, [manifest.id, manifest.short]);

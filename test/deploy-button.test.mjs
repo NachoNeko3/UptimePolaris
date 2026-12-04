@@ -17,7 +17,8 @@ const toml = readFileSync(join(root, 'backends/worker/wrangler.toml'), 'utf8');
 const tomlArray = key => JSON.parse(toml.match(new RegExp(`^${key}\\s*=\\s*(\\[[\\s\\S]*?\\])`, 'm'))[1]);
 assert.ok(Array.isArray(config.assets.run_worker_first));
 assert.deepEqual(config.assets.run_worker_first, tomlArray('run_worker_first'));
-const cfRoutes = readFileSync(join(root, 'backends/worker/cloudflare.config.ts'), 'utf8').match(/runWorkerFirst:\s*(\[[\s\S]*?\])/)[1];
+const cfConfig = readFileSync(join(root, 'backends/worker/cloudflare.config.ts'), 'utf8');
+const cfRoutes = cfConfig.match(/runWorkerFirst:\s*(\[[\s\S]*?\])/)[1];
 assert.deepEqual(config.assets.run_worker_first, JSON.parse(cfRoutes));
 assert.deepEqual(config.triggers.crons, tomlArray('crons'));
 assert.deepEqual(config.compatibility_flags, tomlArray('compatibility_flags'));
@@ -41,9 +42,17 @@ assert.equal(config.durable_objects, undefined);
 assert.equal(config.migrations, undefined);
 // 旧版初始化配置的 Durable Object 类已删除；三份配置都要保留 tombstone，否则线上部署报 10064。
 // The old setup-configuration Durable Object class is gone; all three configs keep the tombstone, or deploys fail with 10064.
-assert.deepEqual(config.exports, { SetupConfiguration: { type: 'durable-object', state: 'deleted' } });
-assert.match(toml, /\[exports\.SetupConfiguration\][\s\S]*?state = "deleted"/);
-assert.match(readFileSync(join(root, 'backends/worker/cloudflare.config.ts'), 'utf8'), /SetupConfiguration:\s*workerExports\.durableObject\(\{ state: "deleted" \}\)/);
+assert.deepEqual(config.exports, {
+  default: { type: 'worker', cache: { enabled: false } },
+  PublicApi: { type: 'worker', cache: { enabled: true } },
+  SetupConfiguration: { type: 'durable-object', state: 'deleted' },
+});
+assert.match(toml, /^\[exports\.default\]\r?\ntype = "worker"\r?\n\[exports\.default\.cache\]\r?\nenabled = false$/m);
+assert.match(toml, /^\[exports\.PublicApi\]\r?\ntype = "worker"\r?\n\[exports\.PublicApi\.cache\]\r?\nenabled = true$/m);
+assert.match(toml, /^\[exports\.SetupConfiguration\]\r?\ntype = "durable-object"\r?\nstate = "deleted"$/m);
+assert.match(cfConfig, /default:\s*workerExports\.worker\(\{ cache: \{ enabled: false \} \}\)/);
+assert.match(cfConfig, /PublicApi:\s*workerExports\.worker\(\{ cache: \{ enabled: true \} \}\)/);
+assert.match(cfConfig, /SetupConfiguration:\s*workerExports\.durableObject\(\{ state: "deleted" \}\)/);
 assert.equal(readFileSync(join(root, '.dev.vars.example'), 'utf8').trim(), 'ADMIN_TOKEN=');
 
 for (const args of [['--config', 'custom.toml'], ['--config=custom.toml'], ['-c', 'custom.toml'], ['-c=custom.toml'], ['-ccustom.toml']]) {

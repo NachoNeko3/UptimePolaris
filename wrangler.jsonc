@@ -4,7 +4,11 @@
   "compatibility_date": "2025-01-01",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "keep_vars": true,
-  "exports": { "SetupConfiguration": { "type": "durable-object", "state": "deleted" } },
+  "exports": {
+    "default": { "type": "worker", "cache": { "enabled": false } },
+    "PublicApi": { "type": "worker", "cache": { "enabled": true } },
+    "SetupConfiguration": { "type": "durable-object", "state": "deleted" }
+  },
   "analytics": { "binding": "ANALYTICS_SQL" },
   "assets": {
     "directory": "./public",

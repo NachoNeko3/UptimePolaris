@@ -4,6 +4,7 @@ import { parseAgentRuntimeConfig, sameAgentRuntimeConfig, type AgentConfiguratio
 import { getDB } from '../db/factory';
 import { readBoundedBody } from '../http/binary';
 import { commandsEnabled } from './commands';
+import { findAgentByToken } from './registry';
 
 type Row = { agent_id: string; desired_json: string | null; desired_revision: string | null; reported_json: string | null; applied_revision: string | null; last_error: string | null };
 type Report = { config: AgentRuntimeConfig; installation: AgentInstallationInfo };
@@ -74,7 +75,7 @@ export async function handleAgentConfigurationExchange(c: Context<{ Bindings: En
   c.header('cache-control', 'private, no-store');
   const db = getDB(c.env);
   const pg = db.type === 'postgres';
-  const agent = await db.queryOne<{ id: string }>(`SELECT id FROM agents WHERE token=${pg ? '$1' : '?'}`, [c.req.param('token') ?? '']);
+  const agent = await findAgentByToken(c.env, c.req.param('token') ?? '');
   if (!agent) return c.json({ error: 'invalid token' }, 401);
   const input = await body(c);
   const config = parseAgentRuntimeConfig(input?.config);
@@ -97,12 +98,13 @@ export async function handleAgentConfigurationExchange(c: Context<{ Bindings: En
   // Application succeeds only when revision and configuration match and no error is reported.
   const applied = previous?.desired_revision && input.revision === previous.desired_revision && desiredConfig && sameAgentRuntimeConfig(desiredConfig, config) && !input.error ? input.revision : null;
   const error = typeof input.error === 'string' && input.error ? input.error : null;
-  if (!previous || previous.reported_json !== reported || previous.applied_revision !== applied || previous.last_error !== error) {
+  const changed = !previous || previous.reported_json !== reported || previous.applied_revision !== applied || previous.last_error !== error;
+  if (changed) {
     await db.execute(`INSERT INTO agent_runtime_configs(agent_id,reported_json,applied_revision,last_error,updated_at) VALUES(${placeholders(pg, 5)})
       ON CONFLICT(agent_id) DO UPDATE SET reported_json=excluded.reported_json,applied_revision=excluded.applied_revision,last_error=excluded.last_error,updated_at=excluded.updated_at`,
     [agent.id, reported, applied, error, Math.floor(Date.now() / 1000)]);
   }
-  const latest = await rowFor(c.env, agent.id);
+  const latest = changed ? await rowFor(c.env, agent.id) : previous;
   const desired = latest?.desired_revision && latest.desired_revision !== applied && latest.desired_json && await commandsEnabled(c.env)
     ? { revision: latest.desired_revision, config: JSON.parse(latest.desired_json) as AgentRuntimeConfig } : null;
   return c.json({ ok: true, runtime_config: desired });

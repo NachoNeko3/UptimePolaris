@@ -6,9 +6,18 @@ import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import { applyD1Migrations } from '../helpers/apply-d1-migrations.mjs';
 
-const bundle = await build({ entryPoints: ['backends/worker/src/api.ts'], bundle: true, write: false, format: 'esm', target: 'es2022', logLevel: 'error',
+const bundle = await build({ stdin: { resolveDir: process.cwd(), loader: 'ts', contents: `
+  import { api } from './backends/worker/src/api';
+  import { invalidatePresentationCache } from './backends/worker/src/lib/presentation/store';
+  export default { fetch(request, env, ctx) {
+    if (new URL(request.url).pathname === '/fixture/reset-presentation') {
+      invalidatePresentationCache(env);
+      return new Response(null, { status: 204 });
+    }
+    return api.fetch(request, env, ctx);
+  } };
+` }, bundle: true, write: false, format: 'esm', target: 'es2022', logLevel: 'error',
   plugins: [{ name: 'stub', setup(b) { b.onResolve({ filter: /^(postgres|cloudflare:sockets)$/ }, ({ path }) => ({ path, namespace: 'fixture' })); b.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path }) => ({ contents: path === 'postgres' ? 'export default function postgres(){throw new Error("unexpected postgres")}' : 'export function connect(){throw new Error("unexpected connect")}' })); } }],
-  footer: { js: 'export default { fetch: api.fetch.bind(api) };' },
 });
 const mf = new Miniflare({ modules: true, script: bundle.outputFiles[0].text, compatibilityDate: '2025-01-01', d1Databases: { DB: 'presentation' }, r2Buckets: { THEMES: 'presentation-themes' }, bindings: { ADMIN_TOKEN: 'fixture', DATABASE_TYPE: 'd1' } });
 const auth = { authorization: 'Bearer fixture', 'content-type': 'application/json' };
@@ -99,10 +108,12 @@ try {
   const stored = await db.prepare("SELECT config_json FROM presentation_state WHERE id='main'").first();
   for (const config of ['{', JSON.stringify({ ...pruned.config, retiredField: true })]) {
     await db.prepare("UPDATE presentation_state SET config_json=? WHERE id='main'").bind(config).run();
+    await mf.dispatchFetch('https://status.example.com/fixture/reset-presentation');
     assert.equal((await req('unknown.example.com', '/api/public/status?fresh=1')).status, 500);
     assert.equal((await req('status.example.com', '/api/admin/presentation', { headers: auth })).status, 500);
   }
   await db.prepare("UPDATE presentation_state SET config_json=? WHERE id='main'").bind(stored.config_json).run();
+  await mf.dispatchFetch('https://status.example.com/fixture/reset-presentation');
   assert.equal((await req('status.example.com', '/api/admin/presentation', { headers: auth })).status, 200);
   console.log('PASS presentation domains, preview authentication, monitor scope and Agent publication');
 } finally { await mf.dispose(); }

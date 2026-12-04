@@ -2,9 +2,26 @@ import { latencySummary, type LatencyTarget, type LatencyPoint, type LatencySumm
 import type { Agent, Env } from '../../types';
 import { parseOptions } from '../../types';
 import { getDB } from '../db/factory';
+import { databaseIdentity } from '../db/setup-control';
 import { hostSQL } from './host-monitor';
 import { agentIsOnline, agentStaleAfterSec } from './liveness';
 import type { ProbeJob } from './probes';
+
+const LATENCY_TARGETS_CACHE_TTL_MS = 30_000;
+interface LatencyTargetsCacheEntry { at: number; targets: LatencyTarget[] }
+let d1LatencyTargetsCache = new WeakMap<D1Database, LatencyTargetsCacheEntry>();
+const postgresLatencyTargetsCache = new Map<string, LatencyTargetsCacheEntry>();
+
+export function invalidateLatencyTargetsCache(env?: Env): void {
+  if (!env) {
+    d1LatencyTargetsCache = new WeakMap<D1Database, LatencyTargetsCacheEntry>();
+    postgresLatencyTargetsCache.clear();
+    return;
+  }
+  const target = databaseIdentity(env);
+  if (typeof target === 'string') postgresLatencyTargetsCache.delete(target);
+  else d1LatencyTargetsCache.delete(target);
+}
 
 export function latencyTarget(row: Record<string, unknown>): LatencyTarget {
   return { id: String(row.id), name: String(row.name), protocol: row.protocol as 'tcp' | 'icmp', host: String(row.host),
@@ -13,14 +30,21 @@ export function latencyTarget(row: Record<string, unknown>): LatencyTarget {
     sort_order: Number(row.sort_order), created_at: String(row.created_at), updated_at: String(row.updated_at) };
 }
 export async function loadLatencyTargets(env: Env): Promise<LatencyTarget[]> {
-  return (await getDB(env).query<Record<string, unknown>>('SELECT * FROM agent_latency_targets ORDER BY sort_order,name,id')).map(latencyTarget);
+  const target = databaseIdentity(env), now = Date.now();
+  const cached = typeof target === 'string' ? postgresLatencyTargetsCache.get(target) : d1LatencyTargetsCache.get(target);
+  if (cached && now - cached.at < LATENCY_TARGETS_CACHE_TTL_MS) return structuredClone(cached.targets);
+  const targets = (await getDB(env).query<Record<string, unknown>>('SELECT * FROM agent_latency_targets ORDER BY sort_order,name,id')).map(latencyTarget);
+  const entry = { at: now, targets };
+  if (typeof target === 'string') postgresLatencyTargetsCache.set(target, entry);
+  else d1LatencyTargetsCache.set(target, entry);
+  return structuredClone(targets);
 }
 const assigned = (target: LatencyTarget, id: string) => !target.agent_ids.length || target.agent_ids.includes(id);
 const targetAddress = (target: LatencyTarget) => target.protocol === 'icmp' ? target.host : `${target.host.includes(':') ? `[${target.host}]` : target.host}:${target.port}`;
 export const latencyVersion = (target: LatencyTarget) => JSON.stringify([target.protocol, target.host, target.port, target.interval_seconds, target.timeout_ms, target.agent_ids, target.enabled, target.updated_at]);
 
-export async function scheduleLatencyJobs(env: Env, now: number, agentId?: string): Promise<void> {
-  const db = getDB(env), targets = (await loadLatencyTargets(env)).filter(target => target.enabled);
+export async function scheduleLatencyJobs(env: Env, now: number, agentId?: string, loadedTargets?: LatencyTarget[]): Promise<void> {
+  const db = getDB(env), targets = (loadedTargets ?? await loadLatencyTargets(env)).filter(target => target.enabled);
   if (!targets.length) return;
   const agents = await db.query<Record<string, unknown>>(hostSQL(db, `SELECT a.id,a.active,a.options_json,m.reported_at,m.report_interval_secs,m.probe_capabilities
     FROM agents a JOIN machine_live m ON m.agent_id=a.id WHERE a.active=1${agentId ? ' AND a.id=?' : ''}`), agentId ? [agentId] : []);
@@ -42,8 +66,8 @@ export async function scheduleLatencyJobs(env: Env, now: number, agentId?: strin
 
 export async function pollLatencyJobs(env: Env, agent: Agent, now: number, limit = 4): Promise<ProbeJob[]> {
   if (!agent.active || parseOptions<{ probe_enabled?: boolean }>(agent.options_json).probe_enabled === false) return [];
-  await scheduleLatencyJobs(env, now, agent.id);
   const db = getDB(env), targets = await loadLatencyTargets(env);
+  await scheduleLatencyJobs(env, now, agent.id, targets);
   const live = await db.queryOne<{ probe_capabilities: string | null }>(hostSQL(db, 'SELECT probe_capabilities FROM machine_live WHERE agent_id=?'), [agent.id]);
   const capabilities: string[] = JSON.parse(live?.probe_capabilities ?? '[]');
   const rows = await db.query<Record<string, unknown>>(hostSQL(db, `SELECT * FROM agent_probe_jobs${db.type === 'd1' ? ' INDEXED BY idx_agent_probe_jobs_active' : ''} WHERE agent_id=? AND latency_target_id IS NOT NULL

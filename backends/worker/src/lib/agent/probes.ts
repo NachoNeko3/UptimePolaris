@@ -8,6 +8,7 @@ import type { Context } from 'hono';
 import type { AddonReading, Agent, AgentMachineOptions, Env, Monitor, ProbeSource, Status } from '../../types';
 import { parseOptions } from '../../types';
 import { getDB } from '../db/factory';
+import { databaseIdentity } from '../db/setup-control';
 import { pollCommands, submitCommandResult } from './commands';
 import { agentIsOnline, agentStaleAfterSec } from './liveness';
 import type { MultiProbeOptions } from '../../../../../shared/monitor-consensus';
@@ -17,6 +18,20 @@ const MAX_ATTEMPTS = 3;
 const LEASE_UPLOAD_SEC = 30;
 const POLL_GRACE_SEC = 90;
 const RESULT_TTL_SEC = 86_400;
+const EXPIRE_THROTTLE_SEC = 300;
+let d1ProbeExpireThrottle = new WeakMap<D1Database, Map<string, number>>();
+const postgresProbeExpireThrottle = new Map<string, Map<string, number>>();
+
+export function resetProbeExpireThrottle(env?: Env): void {
+  if (!env) {
+    d1ProbeExpireThrottle = new WeakMap<D1Database, Map<string, number>>();
+    postgresProbeExpireThrottle.clear();
+    return;
+  }
+  const target = databaseIdentity(env);
+  if (typeof target === 'string') postgresProbeExpireThrottle.delete(target);
+  else d1ProbeExpireThrottle.delete(target);
+}
 
 export interface ProbeJob {
   addons: ProbeAddonRequest;
@@ -50,8 +65,9 @@ export async function handleAgentProbePoll(c: Context<{ Bindings: Env }>): Promi
   if (!agent) return c.json({ error: 'invalid token' }, 401);
   const now = Math.floor(Date.now() / 1000);
   const jobs = await pollAgentProbeJobs(c.env, agent, now, 3);
+  const firstProbeCount = jobs.length;
   jobs.push(...await pollLatencyJobs(c.env, agent, now, 4 - jobs.length));
-  if (jobs.length < 4) jobs.push(...await pollAgentProbeJobs(c.env, agent, now, 4 - jobs.length));
+  if (firstProbeCount === 3 && jobs.length < 4) jobs.push(...await pollAgentProbeJobs(c.env, agent, now, 4 - jobs.length));
   const commands = await pollCommands(c.env, agent, now);
   return c.json({ jobs, commands });
 }
@@ -237,10 +253,20 @@ export async function scheduleAgentProbeJobs(env: Env, monitors: Monitor[], now:
 export async function pollAgentProbeJobs(env: Env, agent: Agent, now: number, limit = MAX_JOBS_PER_POLL): Promise<ProbeJob[]> {
   if (!agent.active || parseOptions<AgentMachineOptions>(agent.options_json).probe_enabled === false) return [];
   const db = getDB(env);
-  const live = await loadLiveFresh(env);
-  await db.execute(db.type === 'postgres'
-    ? "UPDATE agent_probe_jobs SET state='expired' WHERE agent_id=$1 AND state='pending' AND scheduled_at + interval_sec + $2 < $3"
-    : "UPDATE agent_probe_jobs SET state='expired' WHERE agent_id=? AND state='pending' AND scheduled_at + interval_sec + ? < ?", db.type === 'postgres' ? [agent.id, POLL_GRACE_SEC, now] : [agent.id, POLL_GRACE_SEC, now]);
+  const target = databaseIdentity(env);
+  let expiredAt = typeof target === 'string' ? postgresProbeExpireThrottle.get(target) : d1ProbeExpireThrottle.get(target);
+  if (!expiredAt) {
+    expiredAt = new Map<string, number>();
+    if (typeof target === 'string') postgresProbeExpireThrottle.set(target, expiredAt);
+    else d1ProbeExpireThrottle.set(target, expiredAt);
+  }
+  const lastExpiredAt = expiredAt.get(agent.id);
+  if (lastExpiredAt === undefined || now - lastExpiredAt >= EXPIRE_THROTTLE_SEC || now < lastExpiredAt) {
+    expiredAt.set(agent.id, now);
+    await db.execute(db.type === 'postgres'
+      ? "UPDATE agent_probe_jobs SET state='expired' WHERE agent_id=$1 AND state='pending' AND scheduled_at + interval_sec + $2 < $3"
+      : "UPDATE agent_probe_jobs SET state='expired' WHERE agent_id=? AND state='pending' AND scheduled_at + interval_sec + ? < ?", [agent.id, POLL_GRACE_SEC, now]);
+  }
   const rows = await db.query<Record<string, unknown>>(
     db.type === 'postgres'
       ? `SELECT run_id, monitor_id, probe_type, source_version, timeout_ms FROM agent_probe_jobs WHERE agent_id = $1 AND latency_target_id IS NULL AND scheduled_at <= $2 AND scheduled_at + interval_sec + $3 >= $2 AND attempts < $4 AND
@@ -251,6 +277,8 @@ export async function pollAgentProbeJobs(env: Env, agent: Agent, now: number, li
       ? [agent.id, now, POLL_GRACE_SEC, MAX_ATTEMPTS, limit]
       : [agent.id, now, POLL_GRACE_SEC, now, MAX_ATTEMPTS, now, limit],
   );
+  if (!rows.length) return [];
+  const live = await loadLiveFresh(env);
   const jobs: ProbeJob[] = [];
   for (const row of rows) {
     const runId = String(row.run_id);

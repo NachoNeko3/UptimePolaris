@@ -37,7 +37,8 @@ const fakeCache = {
 const cacheKey = key('/api/public/status')!;
 await cachePublicResponse(fakeCache, cacheKey, Response.json({ ok: true }));
 equal('successful response cached', responseCache.size, 1);
-equal('cache TTL is bounded', responseCache.get(cacheKey.url)?.headers.get('cache-control'), 'public, max-age=0, s-maxage=15');
+equal('cache TTL is bounded', responseCache.get(cacheKey.url)?.headers.get('cache-control'), 'public, max-age=15, stale-while-revalidate=45');
+equal('status cache has its purge tag', responseCache.get(cacheKey.url)?.headers.get('cache-tag'), 'public-status');
 await cachePublicResponse(fakeCache, cacheKey, Response.json({ error: 'internal_error' }, { status: 500 }));
 equal('errors are not cached', responseCache.size, 1);
 await cachePublicResponse(fakeCache, cacheKey, new Response('private', { headers: { 'cache-control': 'private, no-store' } }));

@@ -1,9 +1,38 @@
 import type { DBAdapter } from '../db/adapter';
+import type { Env } from '../../types';
+import { getDB } from '../db/factory';
+import { databaseIdentity } from '../db/setup-control';
 import { SubscriptionError, type Subscription, type SubscriptionItem } from '../../../../../shared/subscriptions';
 import { subscriptionItemView } from '../../../../../shared/subscription-runtime';
 
 type Write = { sql: string; params: unknown[] };
 type ItemIndex = Omit<SubscriptionItem, 'days' | 'recent'>;
+interface EnabledCacheEntry { at: number; enabled?: boolean }
+let d1EnabledCache = new WeakMap<D1Database, EnabledCacheEntry>();
+const postgresEnabledCache = new Map<string, EnabledCacheEntry>();
+
+export function invalidateEnabledSubscriptions(env?: Env): void {
+  if (!env) {
+    d1EnabledCache = new WeakMap();
+    postgresEnabledCache.clear();
+    return;
+  }
+  const key = databaseIdentity(env);
+  if (typeof key === 'string') postgresEnabledCache.delete(key);
+  else d1EnabledCache.delete(key);
+}
+
+export async function hasEnabledSubscriptions(env: Env): Promise<boolean> {
+  const key = databaseIdentity(env), now = Date.now();
+  const cached = typeof key === 'string' ? postgresEnabledCache.get(key) : d1EnabledCache.get(key);
+  if (cached?.enabled !== undefined && now >= cached.at && now - cached.at < 60_000) return cached.enabled;
+  const entry: EnabledCacheEntry = { at: now };
+  if (typeof key === 'string') postgresEnabledCache.set(key, entry);
+  else d1EnabledCache.set(key, entry);
+  entry.enabled = await getDB(env).queryOne('SELECT id FROM subscriptions WHERE enabled=1 LIMIT 1') !== null;
+  return entry.enabled;
+}
+
 export class SubscriptionStore {
   constructor(readonly db: DBAdapter) {}
   private async commitLocked(id: string, writes: Write[]): Promise<void> {
@@ -131,6 +160,7 @@ export class SubscriptionStore {
       this.write(`INSERT INTO subscription_items(id,subscription_id,source_id,json,revision,selected,is_public) SELECT ${field('id')},subscription_id,${field('sourceItemId')},json,${field('revision')},${flag('selected')},${flag('isPublic')} FROM subscription_documents WHERE kind='initial-item' AND subscription_id=?`, [subscription.id]),
       this.write("DELETE FROM subscription_documents WHERE kind='initial-item' AND subscription_id=?", [subscription.id]),
     ]);
+    invalidateEnabledSubscriptions();
   }
   async cleanup(): Promise<void> {
     await this.db.execute(this.sql('DELETE FROM subscription_documents WHERE (kind,id) IN (SELECT kind,id FROM subscription_documents WHERE expires_at>0 AND expires_at<=? ORDER BY expires_at LIMIT 500)'), [Math.floor(Date.now() / 1000)]);
@@ -140,6 +170,7 @@ export class SubscriptionStore {
     const guard = this.write("INSERT INTO subscription_documents(kind,id,json) VALUES('guard',?,CASE WHEN EXISTS(SELECT 1 FROM subscriptions WHERE id=? AND revision=? AND json=?) THEN '{}' ELSE NULL END)", [token, previous.id, previous.revision, JSON.stringify(previous)]);
     try {
       await this.commitLocked(previous.id, [guard, this.write('UPDATE subscriptions SET json=?,revision=?,sync_revision=?,enabled=?,next_due=? WHERE id=?', [JSON.stringify(next), next.revision, next.syncRevision, Number(next.enabled && next.archivedAt === null), next.runtime.nextDueAt, previous.id]), ...writes, this.write("DELETE FROM subscription_documents WHERE kind='guard' AND id=?", [token])]);
+      invalidateEnabledSubscriptions();
     } catch (error) {
       if (/subscription_documents.*json|json.*not.null/i.test(String(error))) throw new SubscriptionError('revision_conflict', 409);
       throw error;

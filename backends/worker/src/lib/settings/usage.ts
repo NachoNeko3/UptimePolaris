@@ -9,6 +9,7 @@
 
 import type { Env } from '../../types';
 import { getDB } from '../db/factory';
+import { databaseIdentity } from '../db/setup-control';
 import { usageSQL } from '../db/sql/usage';
 
 /** The free plan's published daily ceilings, as documented in the README. / README 中记录的免费套餐公开每日上限。 */
@@ -40,6 +41,65 @@ function utcDay(now: number): string {
   return new Date(now * 1000).toISOString().slice(0, 10);
 }
 
+interface PendingUsage {
+  rows_read: number;
+  rows_written: number;
+  statements: number;
+  ticks: number;
+  peak_subrequests: number;
+  updated_at: number;
+  startedAt: number;
+}
+interface UsageCache { days: Map<string, PendingUsage>; lock: Promise<void> }
+let d1UsageCache = new WeakMap<D1Database, UsageCache>();
+const postgresUsageCache = new Map<string, UsageCache>();
+
+function usageCache(env: Env): UsageCache {
+  const key = databaseIdentity(env);
+  let cache = typeof key === 'string' ? postgresUsageCache.get(key) : d1UsageCache.get(key);
+  if (!cache) {
+    cache = { days: new Map(), lock: Promise.resolve() };
+    if (typeof key === 'string') postgresUsageCache.set(key, cache);
+    else d1UsageCache.set(key, cache);
+  }
+  return cache;
+}
+
+export function resetUsageCache(env?: Env): void {
+  if (!env) {
+    d1UsageCache = new WeakMap();
+    postgresUsageCache.clear();
+    return;
+  }
+  const key = databaseIdentity(env);
+  if (typeof key === 'string') postgresUsageCache.delete(key);
+  else d1UsageCache.delete(key);
+}
+
+async function withUsageLock<T>(cache: UsageCache, work: () => Promise<T>): Promise<T> {
+  const previous = cache.lock;
+  let release!: () => void;
+  cache.lock = new Promise<void>(resolve => { release = resolve; });
+  await previous;
+  try { return await work(); }
+  finally { release(); }
+}
+
+async function flushDays(env: Env, cache: UsageCache, days: string[]): Promise<void> {
+  const db = getDB(env);
+  for (const day of days) {
+    const pending = cache.days.get(day)!;
+    await db.execute(usageSQL[db.type].accumulate, [day, pending.rows_read, pending.rows_written,
+      pending.statements, pending.ticks, pending.peak_subrequests, pending.updated_at]);
+    cache.days.delete(day);
+  }
+}
+
+export async function flushTickUsage(env: Env): Promise<void> {
+  const cache = usageCache(env);
+  await withUsageLock(cache, () => flushDays(env, cache, [...cache.days.keys()]));
+}
+
 /** Accumulate one tick. Best-effort: never fails the tick it is called from. / 累计一次 tick；尽力执行，不使调用它的 tick 失败。 */
 export async function recordTickUsage(
   env: Env,
@@ -47,16 +107,20 @@ export async function recordTickUsage(
   usage: { rows_read: number; rows_written: number; statements: number },
   peakSubrequests: number,
 ): Promise<void> {
-  const db = getDB(env);
   try {
-    await db.execute(usageSQL[db.type].accumulate, [
-      utcDay(now),
-      Math.max(0, Math.round(usage.rows_read)),
-      Math.max(0, Math.round(usage.rows_written)),
-      Math.max(0, Math.round(usage.statements)),
-      Math.max(0, Math.round(peakSubrequests)),
-      now,
-    ]);
+    const cache = usageCache(env), day = utcDay(now);
+    await withUsageLock(cache, async () => {
+      const pending = cache.days.get(day) ?? { rows_read: 0, rows_written: 0, statements: 0, ticks: 0, peak_subrequests: 0, updated_at: now, startedAt: now };
+      pending.rows_read += Math.max(0, Math.round(usage.rows_read));
+      pending.rows_written += Math.max(0, Math.round(usage.rows_written));
+      pending.statements += Math.max(0, Math.round(usage.statements));
+      pending.ticks++;
+      pending.peak_subrequests = Math.max(pending.peak_subrequests, Math.max(0, Math.round(peakSubrequests)));
+      pending.updated_at = Math.max(pending.updated_at, now);
+      cache.days.set(day, pending);
+      const due = [...cache.days.keys()].filter(key => key !== day || now - pending.startedAt >= 600 || now < pending.startedAt);
+      if (due.length) await flushDays(env, cache, due);
+    });
   } catch (e) {
     console.error(JSON.stringify({ event: 'usage_record_failed', err: String(e) }));
   }
@@ -78,7 +142,10 @@ export async function loadUsage(env: Env, now: number): Promise<UsageReport> {
   const plan: UsagePlan = env.USAGE_PLAN === 'paid' ? 'paid' : 'free';
   const limits = limitsFor(plan);
 
+  const cache = usageCache(env);
+  return withUsageLock(cache, async () => {
   const row = await db.queryOne<Record<string, unknown>>(usageSQL[db.type].read, [day]);
+  const pending = cache.days.get(day);
 
   const num = (value: unknown): number => {
     const n = Number(value);
@@ -87,13 +154,14 @@ export async function loadUsage(env: Env, now: number): Promise<UsageReport> {
 
   return {
     day,
-    d1RowsRead: num(row?.rows_read),
-    d1RowsWritten: num(row?.rows_written),
-    statements: num(row?.statements),
-    ticks: num(row?.ticks),
-    peakSubrequests: num(row?.peak_subrequests),
+    d1RowsRead: num(row?.rows_read) + (pending?.rows_read ?? 0),
+    d1RowsWritten: num(row?.rows_written) + (pending?.rows_written ?? 0),
+    statements: num(row?.statements) + (pending?.statements ?? 0),
+    ticks: num(row?.ticks) + (pending?.ticks ?? 0),
+    peakSubrequests: Math.max(num(row?.peak_subrequests), pending?.peak_subrequests ?? 0),
     limits,
-    observed: row !== null,
+    observed: row !== null || pending !== undefined,
     plan,
   };
+  });
 }

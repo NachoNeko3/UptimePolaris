@@ -3,7 +3,7 @@
 import type { Context } from 'hono';
 import type { Agent, Env } from '../../types';
 import { withDBScope, withIndependentDBScope } from '../db/factory';
-import { databaseIdentity, requireReadyDatabase } from '../db/setup-control';
+import { databaseIdentity } from '../db/setup-control';
 import { findAgentByToken } from './registry';
 import type { AgentRpcFrame } from './protocol';
 import { dispatchRpc } from './report';
@@ -108,7 +108,6 @@ async function dispatchFrameSafely(env: Env, ws: WebSocket, monitor: Agent, data
   try {
     const msg = JSON.parse(String(data)) as AgentRpcFrame;
     const result = await withIndependentDBScope(env, async (scopedEnv) => {
-      await requireReadyDatabase(scopedEnv);
       if (databaseIdentity(scopedEnv) !== databaseIdentity(env)) throw new Error('database_changed');
       return dispatchRpc(scopedEnv, monitor, msg);
     });

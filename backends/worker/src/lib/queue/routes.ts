@@ -4,7 +4,7 @@ import { safeEqual } from '../auth/service';
 import { getDB } from '../db/factory';
 import { withWriterLease } from '../jobs/writer-lease';
 import { commitTickWrites } from '../jobs/tick-commit';
-import { loadQueue, publicQueueStatus, QueueError, queueWrite } from './control';
+import { invalidateQueueCache, loadQueue, publicQueueStatus, QueueError, queueWrite } from './control';
 export const checkQueueRoutes = new Hono<{
   Bindings: Env;
 }>();
@@ -39,7 +39,7 @@ for (const probe of [false, true])
     }
     await loadQueue(c.env);
     const result = await withWriterLease(c.env, async (owner) => {
-      let snapshot = await loadQueue(c.env);
+      let snapshot = await loadQueue(c.env, { fresh: true });
       if (snapshot.revision !== body.revision)
         throw new QueueError('revision_conflict', 409);
       const now = Math.floor(Date.now() / 1000);
@@ -52,15 +52,17 @@ for (const probe of [false, true])
         snapshot.state.verification = { id, startedAt: now, expiresAt: now + 120, processedAt: null, failed: false };
         snapshot.state.lastError = null;
         await commitTickWrites(getDB(c.env), owner, now, [queueWrite(c.env, snapshot)]);
+        invalidateQueueCache(c.env);
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([c.env.CHECK_QUEUE.send({ type: 'probe', id, generation: snapshot.state.generation, createdAt: now, expiresAt: now + 120 }), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('enqueue_timeout')), 10000); })]);
         }
         catch {
-          snapshot = await loadQueue(c.env);
+          snapshot = await loadQueue(c.env, { fresh: true });
           snapshot.state.verification!.failed = true;
           snapshot.state.lastError = { code: 'enqueue_failed', at: now };
           await commitTickWrites(getDB(c.env), owner, Math.floor(Date.now() / 1000), [queueWrite(c.env, snapshot)]);
+          invalidateQueueCache(c.env);
           throw new QueueError('enqueue_failed');
         }
         finally {
@@ -81,6 +83,7 @@ for (const probe of [false, true])
           snapshot.state.pending = {};
           snapshot.state.lastError = null;
           await commitTickWrites(getDB(c.env), owner, now, [queueWrite(c.env, snapshot)]);
+          invalidateQueueCache(c.env);
         }
       }
       return publicQueueStatus(c.env, await loadQueue(c.env));

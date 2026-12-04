@@ -12,6 +12,8 @@ const d1 = {
     'SELECT type, target, method, expected_status, keyword, interval_sec, timeout_ms, check_ssl, check_domain, check_dns, options_json, push_token, agent_id, is_public FROM monitors WHERE id = ?',
   /** One monitor by id including paused rows, so manual check can distinguish 404 from 409. / 按 ID 取监控（含暂停），让手动检查区分 404 和 409。 */
   byId: 'SELECT * FROM monitors WHERE id = ?',
+  publicActiveById: 'SELECT * FROM monitors WHERE id = ? AND active = 1 AND is_public = 1',
+  publicActiveByNumId: 'SELECT * FROM monitors WHERE num_id = ? AND active = 1 AND is_public = 1',
   /** Public detail by `num_id`, the id the status page uses. / 按 `num_id` 取公开详情，这是状态页使用的 ID。 */
   publicDetail:
     'SELECT id, name, type, target, group_id, active, interval_sec, timeout_ms FROM monitors WHERE num_id = ? AND is_public = 1',
@@ -66,6 +68,8 @@ const postgres: MonitorSQL = {
   storedForUpdate:
     'SELECT type, target, method, expected_status, keyword, interval_sec, timeout_ms, check_ssl, check_domain, check_dns, options_json, push_token, agent_id, is_public FROM monitors WHERE id = $1',
   byId: 'SELECT * FROM monitors WHERE id = $1',
+  publicActiveById: 'SELECT * FROM monitors WHERE id = $1 AND active = 1 AND is_public = 1',
+  publicActiveByNumId: 'SELECT * FROM monitors WHERE num_id = $1 AND active = 1 AND is_public = 1',
   publicDetail:
     'SELECT id, name, type, target, group_id, active, interval_sec, timeout_ms FROM monitors WHERE num_id = $1 AND is_public = 1',
   agentByNumId:

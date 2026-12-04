@@ -14,7 +14,7 @@ import { runSubscription } from '../subscriptions/runtime';
 import { subscriptionTransport } from '../subscriptions/config';
 import { AiStore, aiStorageError } from '../ai/store';
 import { retryPending } from '../notification/dispatch';
-import { loadQueue, queueWrite } from './control';
+import { invalidateQueueCache, loadQueue, queueWrite } from './control';
 import { queueEligible } from './producer';
 import { parseQueueMessage, sameQueueTask } from './messages';
 
@@ -37,7 +37,7 @@ export async function consumeCheckQueue(batch: MessageBatch<unknown>, env: Env, 
       }
       try {
         const result = await withWriterLease(scoped, async (owner, ensure) => {
-          let snapshot = await loadQueue(scoped), now = Math.floor(Date.now() / 1000);
+          let snapshot = await loadQueue(scoped, { fresh: true }), now = Math.floor(Date.now() / 1000);
           if (body.generation !== snapshot.state.generation)
             return true;
           if (body.type === 'probe') {
@@ -47,6 +47,7 @@ export async function consumeCheckQueue(batch: MessageBatch<unknown>, env: Env, 
               snapshot.state.lastProcessedAt = now;
               snapshot.state.lastError = null;
               await commitTickWrites(getDB(scoped), owner, now, [queueWrite(scoped, snapshot)]);
+              invalidateQueueCache(scoped);
             }
             return true;
           }
@@ -56,6 +57,7 @@ export async function consumeCheckQueue(batch: MessageBatch<unknown>, env: Env, 
           if (!scoped.CHECK_QUEUE) {
             snapshot.state.lastError = { code: 'binding_missing', at: now };
             await commitTickWrites(getDB(scoped), owner, now, [queueWrite(scoped, snapshot)]);
+            invalidateQueueCache(scoped);
             return false;
           }
           if (pending.message.createdAt !== body.createdAt || pending.message.expiresAt !== body.expiresAt || !pending.message.tasks.every(task => body.tasks.some(sent => sameQueueTask(task, sent))))
@@ -150,6 +152,7 @@ export async function consumeCheckQueue(batch: MessageBatch<unknown>, env: Env, 
             writes.writes.push(queueWrite(scoped, snapshot));
             await ensure();
             await commitTickWrites(db, owner, Math.floor(Date.now() / 1000), writes.writes, writes.monitors, writes.checks);
+            invalidateQueueCache(scoped);
             for (const publish of writes.afterCommit)
               try {
                 await publish();
@@ -160,10 +163,11 @@ export async function consumeCheckQueue(batch: MessageBatch<unknown>, env: Env, 
             return !pending.message.tasks.length;
           }
           catch {
-            snapshot = await loadQueue(scoped);
+            snapshot = await loadQueue(scoped, { fresh: true });
             snapshot.state.lastError = { code: 'consumer_failed', at: now };
             await ensure();
             await commitTickWrites(db, owner, Math.floor(Date.now() / 1000), [queueWrite(scoped, snapshot)]);
+            invalidateQueueCache(scoped);
             return false;
           }
         }, body.type === 'checks', deadline);

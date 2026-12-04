@@ -21,6 +21,8 @@ export class DatabaseConfigurationError extends Error {
 const table = '_polaris_database';
 const encoder = new TextEncoder();
 const deployments = new WeakMap<Env, Env>();
+let readyD1Databases = new WeakSet<D1Database>();
+const readyPostgresDatabases = new Set<string>();
 
 export function rememberDeployment(scoped: Env, source: Env): void {
   deployments.set(scoped, deployments.get(source) ?? source);
@@ -45,6 +47,17 @@ export function deployedDatabaseType(env: Env): DatabaseType {
 
 export function databaseIdentity(env: Env): string | D1Database {
   return databaseType(env) === 'postgres' ? `postgres:${env.DATABASE_URL ?? ''}` : env.DB;
+}
+
+export function resetDatabaseReadyCache(env?: Env): void {
+  if (!env) {
+    readyD1Databases = new WeakSet<D1Database>();
+    readyPostgresDatabases.clear();
+    return;
+  }
+  const target = databaseIdentity(env);
+  if (typeof target === 'string') readyPostgresDatabases.delete(target);
+  else readyD1Databases.delete(target);
 }
 
 async function databaseControlRow(env: Env): Promise<ControlRow | null> {
@@ -105,7 +118,13 @@ export async function requireReadyDatabase(env: Env): Promise<void> {
 }
 
 export async function pendingDatabase(env: Env): Promise<boolean> {
-  return (await databaseControlRow(env))?.phase === 'pending';
+  const target = databaseIdentity(env);
+  if (typeof target === 'string' ? readyPostgresDatabases.has(target) : readyD1Databases.has(target)) return false;
+  const row = await databaseControlRow(env);
+  if (row?.phase === 'pending') return true;
+  if (typeof target === 'string') readyPostgresDatabases.add(target);
+  else readyD1Databases.add(target);
+  return false;
 }
 
 export async function pendingDatabaseUrl(env: Env): Promise<string | undefined> {
@@ -160,6 +179,7 @@ export async function claimDatabase(env: Env, type: DatabaseType, url: string | 
   const deployed = deployedDatabase(env);
   const source = type === deployedDatabaseType(env) && (type === 'd1' || deployed.DATABASE_URL === url) ? 'deployment' : 'selected';
   await db.execute(`INSERT INTO ${table} (id, type, source, operation, phase, lease_id, lease_until) SELECT 1, ${bind(1)}, ${bind(2)}, ${bind(3)}, 'pending', ${bind(4)}, ${bind(5)} WHERE NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM auth_setup_state WHERE completed = 1) ON CONFLICT (id) DO NOTHING`, [type, source, operation, lease, now + 600]);
+  resetDatabaseReadyCache(env);
   let row = await databaseControlRow(env);
   if (!row || row.phase === 'active' || row.type !== type) return null;
   if (row.lease_id !== lease) {
@@ -183,6 +203,7 @@ export async function markAccountStarted(env: Env, operation: string, lease: str
 
 export async function finishDatabaseClaim(env: Env, operation: string, lease: string): Promise<void> {
   await updateClaim(env, operation, lease, "phase = 'active', lease_id = NULL, lease_until = 0", true);
+  resetDatabaseReadyCache(env);
 }
 
 export async function releaseDatabaseClaim(env: Env, operation: string, lease: string): Promise<void> {
@@ -196,10 +217,12 @@ export async function resetAccountStarted(env: Env, operation: string, lease: st
 export async function abandonDatabaseClaim(env: Env, operation: string, lease: string): Promise<void> {
   const pg = databaseType(env) === 'postgres';
   await getDB(env).execute(`DELETE FROM ${table} WHERE id = 1 AND operation = ${pg ? '$1' : '?'} AND lease_id = ${pg ? '$2' : '?'} AND phase = 'pending' AND account_started = 0`, [operation, lease]);
+  resetDatabaseReadyCache(env);
 }
 
 export async function discardPendingDatabase(env: Env): Promise<boolean> {
   const pg = databaseType(env) === 'postgres';
   const result = await getDB(env).execute(`DELETE FROM ${table} WHERE id = 1 AND phase = 'pending' AND account_started = 0 AND (lease_id IS NULL OR lease_until <= ${pg ? '$1' : '?'})`, [Math.floor(Date.now() / 1000)]);
+  resetDatabaseReadyCache(env);
   return result.rowsAffected === 1;
 }

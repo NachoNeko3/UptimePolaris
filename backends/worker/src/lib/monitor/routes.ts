@@ -21,7 +21,7 @@ import { monitorSQL } from '../db/sql/monitors';
 import { groupExists } from '../group/groups';
 import { existingTagIds, loadMonitorTags, monitorTagWrites } from '../group/tags';
 import { runMonitorCheck } from '../jobs/tick';
-import { invalidateMonitorDetail, visibilityRevisionWrite } from '../public/cache';
+import { invalidateMonitorDetail, invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { readAll } from '../settings/store';
 import { clampInteger } from '../util';
 import { invalidateConfig, invalidateLive, lastD1Meta, loadAllMonitors, logMeta } from './store';
@@ -86,6 +86,7 @@ monitorRoutes.post('/api/monitors/visibility', async (c) => {
       : `UPDATE monitors SET is_public=?, updated_at=? WHERE id IN (${placeholders})`, params: [body.is_public ? 1 : 0, now, ...chunk] });
   }
   const changes = await db.commit([...writes, visibilityRevisionWrite(now, db.type === 'postgres')]);
+  invalidateVisibilityRevisionCache(c.env);
   invalidateConfig();
   return c.json({ ok: true, updated: changes.slice(0, writes.length).reduce((sum, count) => sum + count, 0), is_public: body.is_public });
 });
@@ -179,6 +180,7 @@ monitorRoutes.post('/api/monitors', async (c) => {
   let inserted: number;
   try {
     [inserted] = await commitMonitorConfiguration(db, id, options, now, insertWrites, { groupId: body.group_id, tagIds: body.tag_ids });
+    invalidateVisibilityRevisionCache(c.env);
   } catch (error) {
     if (/UNIQUE constraint failed: monitors.id|monitors_pkey/.test(String(error))) return c.json({ error: 'conflict' }, 409);
     if (error instanceof MonitorAlertParentInvalid) return c.json({ error: error.message }, 400);
@@ -302,6 +304,7 @@ monitorRoutes.put('/api/monitors/:id', async (c) => {
   let updateResults: number[];
   try {
     updateResults = await commitMonitorConfiguration(updateDb, id, options, now, updateWrites, { groupId: body.group_id, tagIds: body.tag_ids });
+    invalidateVisibilityRevisionCache(c.env);
   } catch (error) {
     if (/UNIQUE constraint failed: monitors.id|monitors_pkey/.test(String(error))) return c.json({ error: 'conflict' }, 409);
     if (error instanceof MonitorAlertParentInvalid) return c.json({ error: error.message }, 400);

@@ -19,7 +19,7 @@ function bounded(promise, label, ms = 10000) {
 
 const bundled = await build({
   entryPoints: ['backends/worker/src/index.ts'], bundle: true, format: 'esm', platform: 'neutral', target: 'es2022', write: false,
-  external: ['cloudflare:sockets'], logLevel: 'error',
+  external: ['cloudflare:sockets', 'cloudflare:workers'], logLevel: 'error',
   plugins: [{ name: 'd1-fixture', setup(builder) {
     builder.onResolve({ filter: /^postgres$/ }, () => ({ path: 'postgres-stub', namespace: 'stub' }));
     builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: "export default function postgres() { throw new Error('Postgres is outside this fixture'); }" }));

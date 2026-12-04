@@ -1,8 +1,9 @@
 import { Hono } from 'hono';
 import type { Env } from '../../types';
 import { getDB } from '../db/factory';
-import { visibilityRevisionWrite } from '../public/cache';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from '../public/cache';
 import { agentPresentationEnabled } from './store';
+import { invalidateAgentTokenCache } from '../agent/registry';
 
 export interface AgentGroup { id: string; name: string; weight: number; count: number }
 export interface AgentTag { id: string; name: string; color: string; count: number }
@@ -42,6 +43,7 @@ for (const kind of ['groups', 'tags'] as const) {
     let changes: number[];
     try {
       changes = await db.commit([{ sql, params: update ? [name, extra, now, id] : [name, extra, now, id, now] }, visibilityRevisionWrite(now, db.type === 'postgres')]);
+      invalidateVisibilityRevisionCache(c.env);
     } catch (error) {
       if ((error as { code?: string }).code === '23505' || /UNIQUE constraint failed/i.test(String(error))) return c.json({ error: 'name_exists' }, 409);
       throw error;
@@ -53,6 +55,8 @@ for (const kind of ['groups', 'tags'] as const) {
     if (!await agentPresentationEnabled(c.env)) return c.json({ error: 'agent_page_disabled' }, 409);
     const db = getDB(c.env);
     await db.commit([{ sql: `DELETE FROM ${table} WHERE id=${db.type === 'postgres' ? '$1' : '?'}`, params: [c.req.param('id')] }, visibilityRevisionWrite(Math.floor(Date.now() / 1000), db.type === 'postgres')]);
+    if (kind === 'groups') invalidateAgentTokenCache(c.env);
+    invalidateVisibilityRevisionCache(c.env);
     return c.json({ ok: true });
   });
 }
@@ -73,6 +77,8 @@ agentTaxonomyRoutes.put('/api/admin/agents/:id/taxonomy', async c => {
     ...[...new Set(body.tag_ids as string[])].map(tag => ({ sql: `INSERT INTO agent_tag_links(agent_id,tag_id) VALUES(${arg(1)},${arg(2)})`, params: [id, tag] })),
     visibilityRevisionWrite(now, db.type === 'postgres'),
     ]);
+    invalidateAgentTokenCache(c.env, { id });
+    invalidateVisibilityRevisionCache(c.env);
   } catch (error) {
     if ((error as { code?: string }).code === '23503' || /FOREIGN KEY constraint failed/i.test(String(error))) return c.json({ error: 'invalid_reference' }, 400);
     throw error;

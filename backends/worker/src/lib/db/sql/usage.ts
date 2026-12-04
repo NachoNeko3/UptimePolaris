@@ -21,12 +21,12 @@ const d1 = {
    */
   accumulate: `INSERT INTO usage_daily
       (day, rows_read, rows_written, statements, ticks, peak_subrequests, updated_at)
-    VALUES (?, ?, ?, ?, 1, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(day) DO UPDATE SET
       rows_read        = rows_read + excluded.rows_read,
       rows_written     = rows_written + excluded.rows_written,
       statements       = statements + excluded.statements,
-      ticks            = ticks + 1,
+      ticks            = ticks + excluded.ticks,
       peak_subrequests = MAX(peak_subrequests, excluded.peak_subrequests),
       updated_at       = excluded.updated_at`,
 
@@ -38,12 +38,12 @@ type UsageSQL = { [K in keyof typeof d1]: string };
 const postgres: UsageSQL = {
   accumulate: `INSERT INTO usage_daily
       (day, rows_read, rows_written, statements, ticks, peak_subrequests, updated_at)
-    VALUES ($1, $2, $3, $4, 1, $5, $6)
+    VALUES ($1, $2, $3, $4, $5, $6, $7)
     ON CONFLICT (day) DO UPDATE SET
       rows_read        = usage_daily.rows_read + EXCLUDED.rows_read,
       rows_written     = usage_daily.rows_written + EXCLUDED.rows_written,
       statements       = usage_daily.statements + EXCLUDED.statements,
-      ticks            = usage_daily.ticks + 1,
+      ticks            = usage_daily.ticks + EXCLUDED.ticks,
       peak_subrequests = GREATEST(usage_daily.peak_subrequests, EXCLUDED.peak_subrequests),
       updated_at       = EXCLUDED.updated_at`,
 

@@ -8,6 +8,16 @@ compatibility_flags = ["nodejs_compat", "global_fetch_strictly_public"]
 [analytics]
 binding = "ANALYTICS_SQL"
 
+[exports.default]
+type = "worker"
+[exports.default.cache]
+enabled = false
+
+[exports.PublicApi]
+type = "worker"
+[exports.PublicApi.cache]
+enabled = true
+
 # 旧版初始化配置使用的 Durable Object 已删除；保留 tombstone 让仍存在的命名空间可以清理。
 # The Durable Object used by the old setup configuration is gone; keep a tombstone so an existing namespace can be deleted.
 [exports.SetupConfiguration]

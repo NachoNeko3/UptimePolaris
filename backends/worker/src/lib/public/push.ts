@@ -6,7 +6,7 @@ import { safeEqual, sha256Hex } from '../auth/service';
 import { getDB } from '../db/factory';
 import { heartbeatSQL } from '../db/sql/heartbeat';
 import { monitorSQL } from '../db/sql/monitors';
-import { visibilityRevisionWrite } from './cache';
+import { invalidateVisibilityRevisionCache, visibilityRevisionWrite } from './cache';
 
 export const pushRoutes = new Hono<{ Bindings: Env }>();
 
@@ -49,6 +49,7 @@ pushRoutes.post('/:id', bodyLimit({
   ] };
   const saved = previous ? (await db.execute(write.sql, write.params)).rowsAffected
     : (await db.commit([write, visibilityRevisionWrite(now, db.type === 'postgres')]))[0];
+  if (!previous) invalidateVisibilityRevisionCache(c.env);
   if (!saved) {
     c.header('www-authenticate', 'Bearer');
     return c.json({ error: 'unauthorized' }, 401);

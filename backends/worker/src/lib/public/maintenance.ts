@@ -56,7 +56,7 @@ export function maintenanceState(
 }
 
 export async function publicMaintenance(env: Env) {
-  const { values } = await readAll(env, true);
+  const { values } = await readAll(env);
   return maintenanceState(
     values['maintenance.scheduleEnabled']
       ? (values['alerts.maintenanceWindows'] as MaintenanceWindow[])

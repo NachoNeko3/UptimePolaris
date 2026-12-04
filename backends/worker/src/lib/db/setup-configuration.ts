@@ -1,5 +1,5 @@
 import type { Env } from '../../types';
-import { DatabaseConfigurationError, databaseType, decryptUrl, deploymentEnv, encryptUrl, type DatabaseType } from './setup-control';
+import { DatabaseConfigurationError, databaseType, decryptUrl, deploymentEnv, encryptUrl, resetDatabaseReadyCache, type DatabaseType } from './setup-control';
 
 interface DatabaseConfiguration {
   id: string;
@@ -31,6 +31,7 @@ async function loadDatabaseConfiguration(env: Env): Promise<DatabaseConfiguratio
 }
 
 export async function saveDatabaseConfiguration(env: Env): Promise<string | undefined> {
+  resetDatabaseReadyCache(env);
   const original = deploymentEnv(env);
   if (!original.CONFIG) {
     if (databaseType(env) !== databaseType(original) || databaseType(env) === 'postgres' && env.DATABASE_URL !== original.DATABASE_URL) throw new DatabaseConfigurationError();

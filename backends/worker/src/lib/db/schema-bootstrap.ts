@@ -659,4 +659,13 @@ export const BOOTSTRAP_FILES: readonly BootstrapFile[] = [
       "CREATE INDEX idx_agent_latency_samples_series ON agent_latency_samples(agent_id, target_id, checked_at, id)",
     ],
   },
+  {
+    name: "0066_d1_write_read_optimization.sql",
+    statements: [
+      "CREATE INDEX IF NOT EXISTS idx_monitors_active_created ON monitors(active, created_at)",
+      "CREATE INDEX IF NOT EXISTS idx_agents_active ON agents(active)",
+      "CREATE INDEX IF NOT EXISTS idx_agent_commands_terminal ON agent_commands(queued_at) WHERE state IN ('completed', 'expired')",
+      "DROP INDEX IF EXISTS idx_agent_probe_jobs_latest",
+    ],
+  },
 ];

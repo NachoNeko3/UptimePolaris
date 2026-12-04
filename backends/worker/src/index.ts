@@ -1,3 +1,4 @@
+import { WorkerEntrypoint } from 'cloudflare:workers';
 import { api } from './api';
 import { setupRedirect } from './lib/auth/setup-redirect';
 import { databaseConfigured, setupRequirements } from './lib/auth/setup-requirements';
@@ -17,6 +18,15 @@ import { isSetupAsset, setupRequiredResponse } from '../../../shared/setup';
 import { brandIconSvg } from './lib/brand';
 import { consumeCheckQueue } from './lib/queue/consumer';
 import { queueRouting } from './lib/queue/control';
+import { publicCacheKey } from './lib/public/cache';
+
+declare global {
+  namespace Cloudflare {
+    interface GlobalProps {
+      mainModule: typeof import('./index');
+    }
+  }
+}
 
 /**
  * Same-isolate fast path; the database lease covers other isolates.
@@ -99,27 +109,40 @@ async function handleDatabaseRequest(request: Request, env: Env, ctx: ExecutionC
   return api.fetch(request, env, ctx);
 }
 
+/** 在请求数据库作用域内处理初始化和结构检查，再进入页面或 API 路由。 / Handle setup and schema checks in the request database scope before page or API routing. */
+async function handleWorkerFetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  let response: Response;
+  try {
+    response = await withDBScope(env, async (scopedEnv, scopedCtx) => {
+      if (!databaseConfigured(scopedEnv)) {
+        const incomplete = setupRequirements(scopedEnv).some((item) => item.required && !item.ok);
+        return routeBeforeReady(request, scopedEnv, scopedCtx ?? ctx, incomplete ? 'deployment_incomplete' : 'setup_required');
+      }
+      return handleDatabaseRequest(request, scopedEnv, scopedCtx ?? ctx);
+    }, ctx);
+  } catch (error) {
+    if (error instanceof DatabaseConfigurationError) {
+      response = Response.json({ error: 'database_configuration_failed' }, { status: 503, headers: { 'cache-control': 'private, no-store' } });
+    } else {
+      response = internalErrorResponse(error, request.method);
+    }
+  }
+  return pageErrorResponse(request, env, response);
+}
+
+export class PublicApi extends WorkerEntrypoint<Env> {
+  async fetch(request: Request): Promise<Response> {
+    return handleWorkerFetch(request, this.env, this.ctx);
+  }
+}
+
 export default {
   async queue(batch:MessageBatch<unknown>,env:Env,ctx:ExecutionContext){await consumeCheckQueue(batch,env,ctx);},
-  /** 在请求数据库作用域内处理初始化和结构检查，再进入页面或 API 路由。 / Handle setup and schema checks in the request database scope before page or API routing. */
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    let response: Response;
-    try {
-      response = await withDBScope(env, async (scopedEnv, scopedCtx) => {
-        if (!databaseConfigured(scopedEnv)) {
-          const incomplete = setupRequirements(scopedEnv).some((item) => item.required && !item.ok);
-          return routeBeforeReady(request, scopedEnv, scopedCtx ?? ctx, incomplete ? 'deployment_incomplete' : 'setup_required');
-        }
-        return handleDatabaseRequest(request, scopedEnv, scopedCtx ?? ctx);
-      }, ctx);
-    } catch (error) {
-      if (error instanceof DatabaseConfigurationError) {
-        response = Response.json({ error: 'database_configuration_failed' }, { status: 503, headers: { 'cache-control': 'private, no-store' } });
-      } else {
-        response = internalErrorResponse(error, request.method);
-      }
+    if (publicCacheKey(request) !== null && typeof ctx?.exports?.PublicApi?.fetch === 'function') {
+      return ctx.exports.PublicApi.fetch(request);
     }
-    return pageErrorResponse(request, env, response);
+    return handleWorkerFetch(request, env, ctx);
   },
 
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {

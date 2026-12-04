@@ -1,4 +1,4 @@
-import { RING_SIZE, type DayStat, type Env, type LiveState, type Monitor, type RingHeartbeat } from '../../types';
+import { RING_SIZE, type DayStat, type Env, type LiveState, type Monitor, type MonitorType, type RingHeartbeat } from '../../types';
 import { D1Adapter } from '../db/d1';
 import { getDB } from '../db/factory';
 import { databaseIdentity } from '../db/setup-control';
@@ -54,6 +54,42 @@ export async function loadPublicMonitors(env: Env): Promise<Monitor[]> {
   const monitors = await getDB(env).query<Monitor>('SELECT * FROM monitors WHERE active=1 AND is_public=1 ORDER BY created_at');
   const pending = await pendingExternalMonitors(env, monitors);
   return monitors.filter(m => !pending.has(m.id));
+}
+
+export async function loadPublicMonitorById(env: Env, id: string): Promise<Monitor | null> {
+  const db = getDB(env);
+  const row = await db.queryOne<Monitor>(monitorSQL[db.type].publicActiveById, [id]);
+  return publicMonitorIfReady(env, row);
+}
+
+export async function loadPublicMonitorByNumId(env: Env, numId: number, options?: { type?: MonitorType }): Promise<Monitor | null> {
+  const db = getDB(env);
+  const row = await db.queryOne<Monitor>(monitorSQL[db.type].publicActiveByNumId, [numId]);
+  if (!row || options?.type && row.type !== options.type) return null;
+  return publicMonitorIfReady(env, row);
+}
+
+async function publicMonitorIfReady(env: Env, row: Monitor | null): Promise<Monitor | null> {
+  if (!row) return null;
+  const db = getDB(env);
+  if (row.type === 'agent') {
+    if (!row.agent_id) return null;
+    const report = await db.queryOne<{ ok: number }>(
+      `SELECT 1 AS ok FROM machine_live WHERE agent_id = ${db.type === 'postgres' ? '$1' : '?'} AND reported_at IS NOT NULL LIMIT 1`,
+      [row.agent_id],
+    );
+    if (!report) return null;
+  } else if (row.type === 'push') {
+    const heartbeat = await db.queryOne<{ ok: number }>(
+      `SELECT 1 AS ok FROM push_heartbeats WHERE monitor_id = ${db.type === 'postgres' ? '$1' : '?'} LIMIT 1`,
+      [row.id],
+    );
+    if (!heartbeat) {
+      const history = await loadHeartbeats(env, [row.id]);
+      if (!history.get(row.id)?.some(point => point.up !== 4)) return null;
+    }
+  }
+  return row;
 }
 
 export async function pendingExternalMonitors(env: Env, monitors: Monitor[]): Promise<Set<string>> {
